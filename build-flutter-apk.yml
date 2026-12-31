@@ -18,12 +18,14 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Flutter
+      - name: Setup Flutter (latest stable)
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.24.3"
           channel: stable
           cache: true
+
+      - name: Clean any stray Gradle init scripts
+        run: rm -rf ~/.gradle/init.gradle ~/.gradle/init.d
 
       - name: Generate Android project scaffolding if missing
         run: |
@@ -68,8 +70,10 @@ jobs:
           mf.write_text(txt, encoding="utf-8")
 
           for kt in Path("android/app/src/main").rglob("MainActivity.kt"):
+              lines = kt.read_text(encoding="utf-8").splitlines()
+              pkg = next((l for l in lines if l.startswith("package ")), "package com.matrix.music.matrix_music")
               kt.write_text(
-                  "package com.matrix.music.matrix_music\n\n"
+                  f"{pkg}\n\n"
                   "import com.ryanheise.audioservice.AudioServiceActivity\n\n"
                   "class MainActivity: AudioServiceActivity()\n",
                   encoding="utf-8",
