@@ -13,7 +13,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -31,7 +31,7 @@ jobs:
             flutter create --platforms=android --org com.matrix.music --project-name matrix_music .
           fi
 
-      - name: Patch AndroidManifest.xml for native background audio
+      - name: Patch AndroidManifest.xml and MainActivity for background audio
         run: |
           python3 - << 'EOF'
           from pathlib import Path
@@ -49,48 +49,57 @@ jobs:
               if p not in txt:
                   txt = txt.replace("</manifest>", f'    <uses-permission android:name="{p}" />\n</manifest>', 1)
           if "com.ryanheise.audioservice.AudioService" not in txt:
-              svc = '''
-        <service
-            android:name="com.ryanheise.audioservice.AudioService"
-            android:foregroundServiceType="mediaPlayback"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.media.browse.MediaBrowserService" />
-            </intent-filter>
-        </service>
-        <receiver
-            android:name="com.ryanheise.audioservice.MediaButtonReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MEDIA_BUTTON" />
-            </intent-filter>
-        </receiver>
-              '''
-              txt = txt.replace("</application>", svc + "\n    </application>", 1)
+              svc = (
+                  '        <service android:name="com.ryanheise.audioservice.AudioService" '
+                  'android:foregroundServiceType="mediaPlayback" android:exported="true">\n'
+                  '            <intent-filter>\n'
+                  '                <action android:name="android.media.browse.MediaBrowserService" />\n'
+                  '            </intent-filter>\n'
+                  '        </service>\n'
+                  '        <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver" '
+                  'android:exported="true">\n'
+                  '            <intent-filter>\n'
+                  '                <action android:name="android.intent.action.MEDIA_BUTTON" />\n'
+                  '            </intent-filter>\n'
+                  '        </receiver>\n'
+              )
+              txt = txt.replace("</application>", svc + "    </application>", 1)
           txt = txt.replace('android:label="matrix_music"', 'android:label="Matrix"')
           mf.write_text(txt, encoding="utf-8")
-          print("Manifest patched OK")
+
+          for kt in Path("android/app/src/main").rglob("MainActivity.kt"):
+              kt.write_text(
+                  "package com.matrix.music.matrix_music\n\n"
+                  "import com.ryanheise.audioservice.AudioServiceActivity\n\n"
+                  "class MainActivity: AudioServiceActivity()\n",
+                  encoding="utf-8",
+              )
+          print("Manifest and MainActivity patched OK")
           EOF
 
-      - name: Configure Gradle mirror to avoid 429 rate limits
+      - name: Apply Matrix App Logo
         run: |
-          mkdir -p ~/.gradle
-          cat > ~/.gradle/init.gradle << 'EOF'
-          allprojects {
-            repositories {
-              all { ArtifactRepository repo ->
-                if (repo instanceof MavenArtifactRepository) {
-                  def url = repo.url.toString()
-                  if (url.startsWith('https://repo.maven.apache.org/maven2') || url.startsWith('https://repo1.maven.org/maven2')) {
-                    remove repo
-                  }
-                }
-              }
-              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
-              google()
-            }
+          if [ -f "icon.png" ]; then
+            pip3 install --quiet pillow
+            python3 - << 'EOF'
+          from PIL import Image
+          from pathlib import Path
+          img = Image.open("icon.png").convert("RGBA")
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
           }
+          res_dir = Path("android/app/src/main/res")
+          for folder, sz in sizes.items():
+              d = res_dir / folder
+              d.mkdir(parents=True, exist_ok=True)
+              img.resize((sz, sz), Image.LANCZOS).save(d / "ic_launcher.png")
+          print("Applied Matrix logo to all icon densities!")
           EOF
+          fi
 
       - name: Get Flutter packages
         run: flutter pub get
