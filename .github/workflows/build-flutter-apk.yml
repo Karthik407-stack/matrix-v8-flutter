@@ -86,13 +86,12 @@ jobs:
           python3 - << 'EOF'
           from pathlib import Path
           bg_kts = Path("android/build.gradle.kts")
-          bg = Path("android/build.gradle")
           if bg_kts.exists():
               txt = bg_kts.read_text(encoding="utf-8")
               if "setCompileSdkVersion" not in txt:
                   patch = (
                       "\nsubprojects {\n"
-                      "    afterEvaluate {\n"
+                      "    val applySdk = {\n"
                       '        val androidExt = extensions.findByName("android")\n'
                       "        if (androidExt != null) {\n"
                       "            try {\n"
@@ -101,25 +100,11 @@ jobs:
                       "            } catch (_: Exception) {}\n"
                       "        }\n"
                       "    }\n"
+                      "    if (state.executed) { applySdk() } else { afterEvaluate { applySdk() } }\n"
                       "}\n"
                   )
                   bg_kts.write_text(txt + patch, encoding="utf-8")
-          elif bg.exists():
-              txt = bg.read_text(encoding="utf-8")
-              if "compileSdkVersion 36" not in txt:
-                  patch = (
-                      "\nsubprojects {\n"
-                      "    afterEvaluate { project ->\n"
-                      '        if (project.hasProperty("android")) {\n'
-                      "            project.android {\n"
-                      "                compileSdkVersion 36\n"
-                      "            }\n"
-                      "        }\n"
-                      "    }\n"
-                      "}\n"
-                  )
-                  bg.write_text(txt + patch, encoding="utf-8")
-          print("Patched compileSdk 36 OK")
+          print("Patched compileSdk 36 safely OK")
           EOF
 
       - name: Apply Matrix App Logo
