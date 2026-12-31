@@ -1,0 +1,29 @@
+name: matrix_music
+description: Matrix v8.0 — Warm editorial liquid-glass music player with native screen-off playback, strict queue rules, unlimited CSV/TXT/HTTP import-export, and MongoDB cloud sync.
+publish_to: "none"
+version: 8.0.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  just_audio: ^0.9.40
+  audio_service: ^0.18.15
+  audio_session: ^0.1.21
+  http: ^1.2.2
+  shared_preferences: ^2.3.2
+  file_picker: ^8.1.2
+  path_provider: ^2.1.4
+  share_plus: ^10.0.2
+  crypto: ^3.0.5
+  google_fonts: ^6.2.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

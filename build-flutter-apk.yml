@@ -1,0 +1,105 @@
+name: Build Matrix v8 Flutter APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.24.3"
+          channel: stable
+          cache: true
+
+      - name: Generate Android project scaffolding if missing
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android --org com.matrix.music --project-name matrix_music .
+          fi
+
+      - name: Patch AndroidManifest.xml for native background audio
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          mf = Path("android/app/src/main/AndroidManifest.xml")
+          txt = mf.read_text(encoding="utf-8")
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.WAKE_LOCK",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.READ_MEDIA_AUDIO",
+          ]
+          for p in perms:
+              if p not in txt:
+                  txt = txt.replace("</manifest>", f'    <uses-permission android:name="{p}" />\n</manifest>', 1)
+          if "com.ryanheise.audioservice.AudioService" not in txt:
+              svc = '''
+        <service
+            android:name="com.ryanheise.audioservice.AudioService"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+        <receiver
+            android:name="com.ryanheise.audioservice.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+              '''
+              txt = txt.replace("</application>", svc + "\n    </application>", 1)
+          txt = txt.replace('android:label="matrix_music"', 'android:label="Matrix"')
+          mf.write_text(txt, encoding="utf-8")
+          print("Manifest patched OK")
+          EOF
+
+      - name: Configure Gradle mirror to avoid 429 rate limits
+        run: |
+          mkdir -p ~/.gradle
+          cat > ~/.gradle/init.gradle << 'EOF'
+          allprojects {
+            repositories {
+              all { ArtifactRepository repo ->
+                if (repo instanceof MavenArtifactRepository) {
+                  def url = repo.url.toString()
+                  if (url.startsWith('https://repo.maven.apache.org/maven2') || url.startsWith('https://repo1.maven.org/maven2')) {
+                    remove repo
+                  }
+                }
+              }
+              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+              google()
+            }
+          }
+          EOF
+
+      - name: Get Flutter packages
+        run: flutter pub get
+
+      - name: Build Debug APK
+        run: flutter build apk --debug
+
+      - name: Upload Matrix v8 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-v8-flutter-apk
+          path: build/app/outputs/apk/debug/app-debug.apk
