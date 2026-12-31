@@ -18,12 +18,14 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Flutter
+      - name: Setup Flutter (latest stable)
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.24.3"
           channel: stable
           cache: true
+
+      - name: Clean any stray Gradle init scripts
+        run: rm -rf ~/.gradle/init.gradle ~/.gradle/init.d
 
       - name: Generate Android project scaffolding if missing
         run: |
@@ -31,7 +33,7 @@ jobs:
             flutter create --platforms=android --org com.matrix.music --project-name matrix_music .
           fi
 
-      - name: Patch AndroidManifest.xml for native background audio
+      - name: Patch AndroidManifest.xml and MainActivity for background audio
         run: |
           python3 - << 'EOF'
           from pathlib import Path
@@ -66,28 +68,42 @@ jobs:
               txt = txt.replace("</application>", svc + "    </application>", 1)
           txt = txt.replace('android:label="matrix_music"', 'android:label="Matrix"')
           mf.write_text(txt, encoding="utf-8")
-          print("Manifest patched OK")
+
+          for kt in Path("android/app/src/main").rglob("MainActivity.kt"):
+              lines = kt.read_text(encoding="utf-8").splitlines()
+              pkg = next((l for l in lines if l.startswith("package ")), "package com.matrix.music.matrix_music")
+              kt.write_text(
+                  f"{pkg}\n\n"
+                  "import com.ryanheise.audioservice.AudioServiceActivity\n\n"
+                  "class MainActivity: AudioServiceActivity()\n",
+                  encoding="utf-8",
+              )
+          print("Manifest and MainActivity patched OK")
           EOF
 
-      - name: Configure Gradle mirror to avoid 429 rate limits
+      - name: Apply Matrix App Logo
         run: |
-          mkdir -p ~/.gradle
-          cat > ~/.gradle/init.gradle << 'EOF'
-          allprojects {
-            repositories {
-              all { ArtifactRepository repo ->
-                if (repo instanceof MavenArtifactRepository) {
-                  def url = repo.url.toString()
-                  if (url.startsWith('https://repo.maven.apache.org/maven2') || url.startsWith('https://repo1.maven.apache.org/maven2')) {
-                    remove repo
-                  }
-                }
-              }
-              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
-              google()
-            }
+          if [ -f "icon.png" ]; then
+            pip3 install --quiet pillow
+            python3 - << 'EOF'
+          from PIL import Image
+          from pathlib import Path
+          img = Image.open("icon.png").convert("RGBA")
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
           }
+          res_dir = Path("android/app/src/main/res")
+          for folder, sz in sizes.items():
+              d = res_dir / folder
+              d.mkdir(parents=True, exist_ok=True)
+              img.resize((sz, sz), Image.LANCZOS).save(d / "ic_launcher.png")
+          print("Applied Matrix logo to all icon densities!")
           EOF
+          fi
 
       - name: Get Flutter packages
         run: flutter pub get
