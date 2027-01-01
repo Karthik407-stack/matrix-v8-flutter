@@ -1,24 +1,69 @@
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import '../models/models.dart';
 
-/// Real native Android background AudioHandler backed by just_audio + audio_service.
-/// Keeps playing reliably with the screen off and provides full lock-screen controls.
+/// Real native Android background AudioHandler backed by just_audio + audio_service
+/// with a native AndroidEqualizer wired into the AudioPipeline (screen-off safe!).
 class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
-  final AudioPlayer player = AudioPlayer();
+  final AndroidEqualizer? equalizer;
+  late final AudioPlayer player;
+
   final void Function()? onTrackCompleted;
   final void Function()? onSkipNext;
   final void Function()? onSkipPrevious;
   final void Function(String msg)? onLog;
 
-  MatrixAudioHandler({
+  /// Normalized 5-band curves (in dB, scaled dynamically to each device's min/max dB range).
+  static const Map<String, List<double>> presetCurves = {
+    'Flat': [0, 0, 0, 0, 0],
+    'Bass Boost': [7, 4, 0, -1, 0],
+    'Mass / Cinema': [8, 5, -1, 3, 5],
+    'Vocal Clear': [-2, 0, 5, 4, 1],
+    'Melody / Soft': [1, 2, 3, 2, -1],
+    'Pop': [2, 4, 1, 2, 4],
+    'Rock': [5, 2, -2, 3, 6],
+    'EDM / Party': [7, 4, -2, 3, 7],
+    'Hip-Hop': [8, 5, 0, 1, 3],
+    'Classical': [4, 2, -1, 2, 5],
+    'Acoustic': [3, 2, 2, 3, 2],
+    'Late Night': [-3, 1, 2, 1, -2],
+  };
+
+  MatrixAudioHandler._internal({
+    required this.equalizer,
+    required this.player,
     this.onTrackCompleted,
     this.onSkipNext,
     this.onSkipPrevious,
     this.onLog,
   }) {
     _init();
+  }
+
+  factory MatrixAudioHandler({
+    void Function()? onTrackCompleted,
+    void Function()? onSkipNext,
+    void Function()? onSkipPrevious,
+    void Function(String msg)? onLog,
+  }) {
+    final isAndroid = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final eq = isAndroid ? AndroidEqualizer() : null;
+    final audioPlayer = eq != null
+        ? AudioPlayer(
+            audioPipeline: AudioPipeline(androidAudioEffects: [eq]),
+          )
+        : AudioPlayer();
+
+    return MatrixAudioHandler._internal(
+      equalizer: eq,
+      player: audioPlayer,
+      onTrackCompleted: onTrackCompleted,
+      onSkipNext: onSkipNext,
+      onSkipPrevious: onSkipPrevious,
+      onLog: onLog,
+    );
   }
 
   Future<void> _init() async {
@@ -70,7 +115,60 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
     });
   }
 
-  Future<void> playTrack(Track track, {double speed = 1.0, double volume = 1.0}) async {
+  Future<void> setEqEnabled(bool enabled) async {
+    final eq = equalizer;
+    if (eq == null) return;
+    try {
+      await eq.setEnabled(enabled);
+    } catch (e) {
+      onLog?.call('EQ toggle error: $e');
+    }
+  }
+
+  Future<void> applyEqPreset(String presetName) async {
+    final eq = equalizer;
+    if (eq == null) return;
+    try {
+      final curve = presetCurves[presetName] ?? presetCurves['Flat']!;
+      await eq.setEnabled(presetName != 'Flat');
+      final params = await eq.parameters;
+      final bands = params.bands;
+      if (bands.isEmpty) return;
+
+      for (var i = 0; i < bands.length; i++) {
+        final mappedIdx = bands.length == 1
+            ? 0
+            : ((i / (bands.length - 1)) * (curve.length - 1)).round();
+        final desiredDb = curve[mappedIdx.clamp(0, curve.length - 1)];
+        final clamped = desiredDb.clamp(params.minDecibels, params.maxDecibels);
+        await bands[i].setGain(clamped);
+      }
+      onLog?.call('Native EQ applied: $presetName (${bands.length} bands)');
+    } catch (e) {
+      onLog?.call('EQ preset "$presetName" pending audio load: $e');
+    }
+  }
+
+  Future<void> setBandGain(int bandIndex, double gainDb) async {
+    final eq = equalizer;
+    if (eq == null) return;
+    try {
+      await eq.setEnabled(true);
+      final params = await eq.parameters;
+      if (bandIndex < 0 || bandIndex >= params.bands.length) return;
+      final clamped = gainDb.clamp(params.minDecibels, params.maxDecibels);
+      await params.bands[bandIndex].setGain(clamped);
+    } catch (e) {
+      onLog?.call('EQ band update error: $e');
+    }
+  }
+
+  Future<void> playTrack(
+    Track track, {
+    double speed = 1.0,
+    double volume = 1.0,
+    String? eqPreset,
+  }) async {
     try {
       mediaItem.add(
         MediaItem(
@@ -95,9 +193,14 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
         onLog?.call('Streaming (${track.source}): ${track.title}');
         await player.setUrl(track.streamUrl!);
       } else {
-        onLog?.call('No playable audio source for "${track.title}". Import a local MP3/M4A or play from Audius.');
+        onLog?.call('No playable audio source for "${track.title}".');
         return;
       }
+
+      if (eqPreset != null) {
+        await applyEqPreset(eqPreset);
+      }
+
       await player.play();
     } catch (e) {
       onLog?.call('Playback error on "${track.title}": $e');

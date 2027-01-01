@@ -1,7 +1,7 @@
 name: matrix_music
-description: Matrix v8.0 — Warm editorial liquid-glass music player with native screen-off playback, strict queue rules, unlimited CSV/TXT/HTTP import-export, and MongoDB cloud sync.
+description: Matrix v8.1 — Warm editorial liquid-glass music player with JioSaavn + Audius online streaming, native screen-off Android Equalizer (12 presets + live bands), strict queue rules, unlimited CSV/TXT/HTTP import-export, and MongoDB cloud sync.
 publish_to: "none"
-version: 8.0.0+1
+version: 8.1.0+2
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -12,6 +12,7 @@ dependencies:
   just_audio: ^0.9.40
   audio_service: ^0.18.15
   audio_session: ^0.1.21
+  jiosaavn: ^0.1.1
   http: ^1.2.2
   shared_preferences: ^2.3.2
   file_picker: ^8.1.2

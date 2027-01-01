@@ -8,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 import '../models/models.dart';
 import '../services/audio_handler.dart';
 import '../services/audius_service.dart';
+import '../services/jiosaavn_service.dart';
 import '../services/queue_manager.dart';
 import '../services/sync_and_io_service.dart';
 import '../theme/matrix_theme.dart';
@@ -33,6 +34,7 @@ class _HomeShellState extends State<HomeShell> {
   String? _userEmail;
   String? _userId;
   String _activeFilter = 'All';
+  String _searchSource = 'jiosaavn';
   String _settingsQuery = '';
   String _activeLyrics = '';
   int _tabIndex = 0;
@@ -164,7 +166,15 @@ class _HomeShellState extends State<HomeShell> {
   Future<void> _loadTrendingCatalog() async {
     setState(() => _loadingCatalog = true);
     try {
-      final list = await AudiusService.getTrending(limit: 24);
+      List<Track> list = [];
+      try {
+        list = await JioSaavnService.getTrendingByLanguage(_settings.language);
+      } catch (e) {
+        _log('JioSaavn trending fallback to Audius: $e');
+      }
+      if (list.isEmpty) {
+        list = await AudiusService.getTrending(limit: 24);
+      }
       final grouped = <String, List<Track>>{};
       for (final t in list) {
         grouped.putIfAbsent(t.album.isEmpty ? 'Trending Mix' : t.album, () => []).add(t);
@@ -202,6 +212,7 @@ class _HomeShellState extends State<HomeShell> {
       t,
       speed: _settings.playbackSpeed,
       volume: _settings.volumeNorm,
+      eqPreset: _settings.eqPreset,
     );
     _log('Now playing: ${t.title} (${t.source})');
     final lyr = await AudiusService.fetchLyrics(t.title, t.artist);
@@ -270,7 +281,9 @@ class _HomeShellState extends State<HomeShell> {
     if (q.trim().isEmpty) return;
     setState(() => _searching = true);
     try {
-      final list = await AudiusService.searchTracks(q);
+      final list = _searchSource == 'jiosaavn'
+          ? await JioSaavnService.searchTracks(q, language: _settings.language)
+          : await AudiusService.searchTracks(q);
       setState(() => _searchResults = list);
     } catch (e) {
       _toast('Search error: $e');
@@ -615,53 +628,108 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   void _showEqSheet() {
+    final eq = widget.audioHandler.equalizer;
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF1A1715),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setEq) => Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Music Genre EQ Presets', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: MatrixTheme.eqGenrePresets.map((p) {
-                  final active = _settings.eqPreset == p;
-                  return ChoiceChip(
-                    label: Text(p),
-                    selected: active,
-                    selectedColor: MatrixTheme.accentAmber,
-                    labelStyle: TextStyle(color: active ? Colors.black : Colors.white),
-                    onSelected: (_) {
-                      setState(() => _settings.eqPreset = p);
-                      _persist();
-                      setEq(() {});
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 28),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Native Equalizer (Screen-Off Safe)', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: MatrixTheme.eqGenrePresets.map((preset) {
+                    final active = _settings.eqPreset == preset;
+                    return ChoiceChip(
+                      label: Text(preset),
+                      selected: active,
+                      selectedColor: MatrixTheme.accentAmber,
+                      labelStyle: TextStyle(color: active ? Colors.black : Colors.white),
+                      onSelected: (_) async {
+                        _haptic();
+                        setState(() => _settings.eqPreset = preset);
+                        await widget.audioHandler.applyEqPreset(preset);
+                        await _persist();
+                        setEq(() {});
+                      },
+                    );
+                  }).toList(),
+                ),
+                if (eq != null) ...[
+                  const SizedBox(height: 16),
+                  const Text('Frequency Bands', style: TextStyle(fontWeight: FontWeight.w600, color: MatrixTheme.textMuted, fontSize: 12)),
+                  const SizedBox(height: 6),
+                  FutureBuilder<AndroidEqualizerParameters>(
+                    future: eq.parameters,
+                    builder: (_, snap) {
+                      if (!snap.hasData) {
+                        return const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 8),
+                          child: Text('Play a song once to unlock live hardware band sliders.', style: TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
+                        );
+                      }
+                      final params = snap.data!;
+                      return Column(
+                        children: List.generate(params.bands.length, (i) {
+                          final band = params.bands[i];
+                          final hz = band.centerFrequency.round();
+                          final label = hz >= 1000 ? '${(hz / 1000).toStringAsFixed(1)}kHz' : '${hz}Hz';
+                          return StreamBuilder<double>(
+                            stream: band.gainStream,
+                            initialData: band.gain,
+                            builder: (_, gSnap) {
+                              final g = (gSnap.data ?? 0.0).clamp(params.minDecibels, params.maxDecibels);
+                              return Row(
+                                children: [
+                                  SizedBox(width: 56, child: Text(label, style: const TextStyle(fontSize: 11, color: MatrixTheme.textMuted))),
+                                  Expanded(
+                                    child: Slider(
+                                      value: g,
+                                      min: params.minDecibels,
+                                      max: params.maxDecibels,
+                                      activeColor: MatrixTheme.accentAmber,
+                                      onChanged: (v) async {
+                                        await widget.audioHandler.setBandGain(i, v);
+                                        setEq(() {});
+                                      },
+                                    ),
+                                  ),
+                                  SizedBox(width: 44, child: Text('${g.toStringAsFixed(0)}dB', textAlign: TextAlign.right, style: const TextStyle(fontSize: 11))),
+                                ],
+                              );
+                            },
+                          );
+                        }),
+                      );
                     },
-                  );
-                }).toList(),
-              ),
-              const SizedBox(height: 16),
-              Text('Playback Speed: ${_settings.playbackSpeed.toStringAsFixed(2)}×'),
-              Slider(
-                value: _settings.playbackSpeed,
-                min: 0.5,
-                max: 2.0,
-                divisions: 15,
-                activeColor: MatrixTheme.accentAmber,
-                onChanged: (v) {
-                  setState(() => _settings.playbackSpeed = v);
-                  widget.audioHandler.player.setSpeed(v);
-                  _persist();
-                  setEq(() {});
-                },
-              ),
-            ],
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Text('Playback Speed: ${_settings.playbackSpeed.toStringAsFixed(2)}×'),
+                Slider(
+                  value: _settings.playbackSpeed,
+                  min: 0.5,
+                  max: 2.0,
+                  divisions: 15,
+                  activeColor: MatrixTheme.accentAmber,
+                  onChanged: (v) {
+                    setState(() => _settings.playbackSpeed = v);
+                    widget.audioHandler.player.setSpeed(v);
+                    _persist();
+                    setEq(() {});
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -971,7 +1039,7 @@ class _HomeShellState extends State<HomeShell> {
           controller: _searchCtrl,
           onSubmitted: _runSearch,
           decoration: InputDecoration(
-            hintText: 'Search Audius songs & artists...',
+            hintText: _searchSource == 'jiosaavn' ? 'Search Telugu, Hindi, English songs...' : 'Search Audius indie tracks...',
             prefixIcon: const Icon(Icons.search_rounded),
             suffixIcon: IconButton(
               onPressed: () => _runSearch(_searchCtrl.text),
@@ -982,7 +1050,33 @@ class _HomeShellState extends State<HomeShell> {
             border: OutlineInputBorder(borderRadius: BorderRadius.circular(18), borderSide: BorderSide.none),
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            ChoiceChip(
+              label: const Text('JioSaavn'),
+              selected: _searchSource == 'jiosaavn',
+              selectedColor: MatrixTheme.accentAmber,
+              labelStyle: TextStyle(color: _searchSource == 'jiosaavn' ? Colors.black : Colors.white),
+              onSelected: (_) {
+                setState(() => _searchSource = 'jiosaavn');
+                if (_searchCtrl.text.trim().isNotEmpty) _runSearch(_searchCtrl.text);
+              },
+            ),
+            const SizedBox(width: 8),
+            ChoiceChip(
+              label: const Text('Audius Backup'),
+              selected: _searchSource == 'audius',
+              selectedColor: MatrixTheme.accentAmber,
+              labelStyle: TextStyle(color: _searchSource == 'audius' ? Colors.black : Colors.white),
+              onSelected: (_) {
+                setState(() => _searchSource = 'audius');
+                if (_searchCtrl.text.trim().isNotEmpty) _runSearch(_searchCtrl.text);
+              },
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
         OutlinedButton.icon(
           onPressed: _pickLocalAudioFiles,
           icon: const Icon(Icons.audio_file_rounded),
@@ -1204,7 +1298,7 @@ class _HomeShellState extends State<HomeShell> {
               value: _settings.language,
               items: MatrixTheme.languages.map((l) => DropdownMenuItem(value: l, child: Text(l))).toList(),
               onChanged: (v) {
-                if (v != null) { setState(() => _settings.language = v); _persist(); }
+                if (v != null) { setState(() => _settings.language = v); _persist(); _loadTrendingCatalog(); }
               },
             ),
           ),
