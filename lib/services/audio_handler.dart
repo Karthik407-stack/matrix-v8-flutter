@@ -211,7 +211,8 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
       );
 
       await player.setSpeed(speed.clamp(0.5, 2.0));
-      await player.setVolume(volume.clamp(0.0, 1.0));
+      _targetVolume = volume.clamp(0.0, 1.0);
+      await player.setVolume(_targetVolume);
       try {
         await player.setSkipSilenceEnabled(skipSilence);
       } catch (_) {}
@@ -240,11 +241,61 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
     }
   }
 
-  @override
-  Future<void> play() => player.play();
+  double _targetVolume = 1.0;
+
+  Future<void> setSkipSilenceLive(bool enabled) async {
+    try {
+      await player.setSkipSilenceEnabled(enabled);
+    } catch (_) {}
+  }
+
+  Future<void> _rampVolume(double from, double to, int durationMs) async {
+    if (durationMs <= 0) {
+      await player.setVolume(to.clamp(0.0, 1.0));
+      return;
+    }
+    const steps = 6;
+    final stepDelay = Duration(milliseconds: (durationMs / steps).round().clamp(10, 200));
+    for (var i = 1; i <= steps; i++) {
+      final v = from + (to - from) * (i / steps);
+      await player.setVolume(v.clamp(0.0, 1.0));
+      await Future.delayed(stepDelay);
+    }
+  }
+
+  Future<void> playWithFade({int fadeMs = 150, double? volume}) async {
+    if (volume != null) _targetVolume = volume.clamp(0.0, 1.0);
+    if (fadeMs > 0) {
+      await player.setVolume(0.0);
+      await player.play();
+      await _rampVolume(0.0, _targetVolume, fadeMs);
+    } else {
+      await player.setVolume(_targetVolume);
+      await player.play();
+    }
+  }
+
+  Future<void> pauseWithFade({int fadeMs = 150}) async {
+    if (fadeMs > 0 && player.playing) {
+      await _rampVolume(player.volume, 0.0, fadeMs);
+      await player.pause();
+      await player.setVolume(_targetVolume);
+    } else {
+      await player.pause();
+    }
+  }
+
+  Future<void> fadeOutForCrossfade(int fadeMs) async {
+    if (fadeMs > 0 && player.playing) {
+      await _rampVolume(player.volume, 0.0, fadeMs);
+    }
+  }
 
   @override
-  Future<void> pause() => player.pause();
+  Future<void> play() => playWithFade(fadeMs: 120);
+
+  @override
+  Future<void> pause() => pauseWithFade(fadeMs: 120);
 
   @override
   Future<void> stop() async {

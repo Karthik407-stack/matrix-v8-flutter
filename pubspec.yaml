@@ -1,7 +1,7 @@
 name: matrix_music
 description: Matrix v8.2 — Warm editorial liquid-glass music player with Sign-In/Guest gate, multi-language & artist taste onboarding, real JioSaavn albums & songs, auto LOCAL AUDIO scanner, background CSV/TXT/HTTP auto-matching, native Android EQ, smooth animations, and 80+ real settings.
 publish_to: "none"
-version: 8.2.0+3
+version: 8.3.0+4
 
 environment:
   sdk: ">=3.3.0 <4.0.0"

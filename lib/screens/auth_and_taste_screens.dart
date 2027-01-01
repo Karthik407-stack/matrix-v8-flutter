@@ -22,6 +22,7 @@ class AuthGateScreen extends StatefulWidget {
 
 class _AuthGateScreenState extends State<AuthGateScreen> {
   bool _showLoginForm = false;
+  bool _isRegister = false;
   bool _busy = false;
   String? _error;
   final _emailCtrl = TextEditingController();
@@ -54,6 +55,7 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
         backendUrl: widget.settings.backendUrl,
         email: email,
         password: pass,
+        register: _isRegister,
       );
       if (!mounted) return;
       widget.onComplete(isGuest: false, email: email.toLowerCase(), userId: uid);
@@ -143,9 +145,24 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
                                   key: const ValueKey('login'),
                                   crossAxisAlignment: CrossAxisAlignment.stretch,
                                   children: [
-                                    const Text(
-                                      'Sign In / Create Account',
-                                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                                    Row(
+                                      children: [
+                                        ChoiceChip(
+                                          label: const Text('Sign In'),
+                                          selected: !_isRegister,
+                                          selectedColor: accent,
+                                          labelStyle: TextStyle(color: !_isRegister ? Colors.black : Colors.white),
+                                          onSelected: (_) => setState(() => _isRegister = false),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        ChoiceChip(
+                                          label: const Text('Create Account'),
+                                          selected: _isRegister,
+                                          selectedColor: accent,
+                                          labelStyle: TextStyle(color: _isRegister ? Colors.black : Colors.white),
+                                          onSelected: (_) => setState(() => _isRegister = true),
+                                        ),
+                                      ],
                                     ),
                                     const SizedBox(height: 4),
                                     const Text(
@@ -180,6 +197,14 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
                                         ),
                                       ),
                                     ),
+                                    if (_busy)
+                                      const Padding(
+                                        padding: EdgeInsets.only(top: 10),
+                                        child: Text(
+                                          'Waking up cloud server (first login can take ~30–45s)...',
+                                          style: TextStyle(color: MatrixTheme.textMuted, fontSize: 11),
+                                        ),
+                                      ),
                                     if (_error != null) ...[
                                       const SizedBox(height: 10),
                                       Text(
@@ -202,7 +227,7 @@ class _AuthGateScreenState extends State<AuthGateScreen> {
                                               height: 18,
                                               child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
                                             )
-                                          : const Text('Continue with Account', style: TextStyle(fontWeight: FontWeight.w800)),
+                                          : Text(_isRegister ? 'Create Account' : 'Sign In', style: const TextStyle(fontWeight: FontWeight.w800)),
                                     ),
                                     const SizedBox(height: 8),
                                     TextButton(

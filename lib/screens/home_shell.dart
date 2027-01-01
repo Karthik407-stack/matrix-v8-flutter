@@ -11,6 +11,7 @@ import '../services/audio_handler.dart';
 import '../services/audius_service.dart';
 import '../services/jiosaavn_service.dart';
 import '../services/local_scanner_service.dart';
+import '../services/playlist_link_importer.dart';
 import '../services/queue_manager.dart';
 import '../services/sync_and_io_service.dart';
 import '../theme/matrix_theme.dart';
@@ -51,6 +52,7 @@ class _HomeShellState extends State<HomeShell> {
   bool _searching = false;
   bool _playing = false;
   int _autoSkipCount = 0;
+  bool _crossfading = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   StreamSubscription? _posSub;
@@ -106,7 +108,21 @@ class _HomeShellState extends State<HomeShell> {
 
     final p = widget.audioHandler.player;
     _posSub = p.positionStream.listen((d) {
-      if (mounted) setState(() => _position = d);
+      if (!mounted) return;
+      setState(() => _position = d);
+      final cf = _settings.crossfadeSec;
+      final total = _duration.inSeconds;
+      if (cf > 0 && !_crossfading && _playing && total > cf + 4 && _qm.upcoming.isNotEmpty) {
+        final rem = total - d.inSeconds;
+        if (rem <= cf && rem > 0) {
+          _crossfading = true;
+          unawaited(() async {
+            await widget.audioHandler.fadeOutForCrossfade((cf * 400).clamp(250, 2200));
+            await _handleTrackCompleted();
+            _crossfading = false;
+          }());
+        }
+      }
     });
     _durSub = p.durationStream.listen((d) {
       if (mounted && d != null) setState(() => _duration = d);
@@ -268,41 +284,39 @@ class _HomeShellState extends State<HomeShell> {
     if (!mounted) return;
     setState(() => _loadingCatalog = true);
     try {
-      var list = await JioSaavnService.getPersonalizedFeed(
-        languages: _settings.selectedLanguages,
-        artists: _settings.selectedArtists,
-        sortOrder: _settings.homeSortOrder,
-        preferredQuality: _settings.streamQuality,
-      );
+      final results = await Future.wait([
+        JioSaavnService.getPersonalizedAlbums(
+          languages: _settings.selectedLanguages,
+          artists: _settings.selectedArtists,
+          sortOrder: _settings.homeSortOrder,
+        ),
+        JioSaavnService.getPersonalizedFeed(
+          languages: _settings.selectedLanguages,
+          artists: _settings.selectedArtists,
+          sortOrder: _settings.homeSortOrder,
+          preferredQuality: _settings.streamQuality,
+        ),
+      ]);
+      final realAlbums = results[0] as List<AlbumItem>;
+      var list = results[1] as List<Track>;
       if (list.isEmpty) {
         list = await AudiusService.getTrending(limit: 24);
       }
-
-      final grouped = <String, List<Track>>{};
-      for (final t in list) {
-        final key = (t.album.isNotEmpty && t.album != 'Single') ? t.album : '${t.artist} Mix';
-        grouped.putIfAbsent(key, () => []).add(t);
-      }
-
-      final builtAlbums = grouped.entries.map((e) {
-        final first = e.value.first;
-        return AlbumItem(
-          id: 'alb_${e.key.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_')}',
-          title: e.key,
-          type: e.value.length <= 2 ? 'Single' : (e.value.length <= 5 ? 'EP' : 'Album'),
-          language: first.language,
-          year: first.year,
-          creditsLine: e.value.take(3).map((t) => t.artist).toSet().join(' • '),
-          artworkUrl: first.artworkUrl,
-          tracks: e.value,
-        );
-      }).toList();
-
-      if (_settings.homeSortOrder == 'newest') {
-        builtAlbums.sort((a, b) => b.year.compareTo(a.year));
-      } else if (_settings.homeSortOrder == 'oldest') {
-        builtAlbums.sort((a, b) => a.year.compareTo(b.year));
-      }
+      final builtAlbums = realAlbums.isNotEmpty
+          ? realAlbums
+          : list
+              .take(8)
+              .map((t) => AlbumItem(
+                    id: t.id,
+                    title: t.album,
+                    type: 'Single',
+                    language: t.language,
+                    year: t.year,
+                    creditsLine: t.artist,
+                    artworkUrl: t.artworkUrl,
+                    tracks: [t],
+                  ))
+              .toList();
 
       if (!mounted) return;
       setState(() {
@@ -652,7 +666,7 @@ class _HomeShellState extends State<HomeShell> {
               const SizedBox(height: 12),
               TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Playlist Name')),
               const SizedBox(height: 10),
-              TextField(controller: urlCtrl, decoration: const InputDecoration(labelText: 'HTTP / HTTPS CSV or JSON URL (optional)')),
+              TextField(controller: urlCtrl, decoration: const InputDecoration(labelText: 'Spotify / YouTube Music / CSV / JSON URL')),
               const SizedBox(height: 10),
               TextField(
                 controller: bodyCtrl,
@@ -691,17 +705,33 @@ class _HomeShellState extends State<HomeShell> {
                       onPressed: () async {
                         try {
                           final name = nameCtrl.text.trim().isEmpty ? 'Imported' : nameCtrl.text.trim();
-                          final pl = urlCtrl.text.trim().isNotEmpty
-                              ? await SyncAndIoService.importFromHttpUrl(
-                                  name,
-                                  urlCtrl.text.trim(),
-                                  skipDuplicates: _settings.skipDuplicateImports,
-                                )
-                              : SyncAndIoService.parseImportedContent(
+                          final u = urlCtrl.text.trim();
+                          final PlaylistItem pl;
+                          if (u.isNotEmpty && PlaylistLinkImporter.isSpotifyPlaylistUrl(u)) {
+                            pl = await PlaylistLinkImporter.importFromSpotify(
+                              name,
+                              u,
+                              skipDuplicates: _settings.skipDuplicateImports,
+                            );
+                          } else if (u.isNotEmpty && PlaylistLinkImporter.isYouTubePlaylistUrl(u)) {
+                            pl = await PlaylistLinkImporter.importFromYouTube(
+                              name,
+                              u,
+                              skipDuplicates: _settings.skipDuplicateImports,
+                            );
+                          } else if (u.isNotEmpty) {
+                            pl = await SyncAndIoService.importFromHttpUrl(
+                              name,
+                              u,
+                              skipDuplicates: _settings.skipDuplicateImports,
+                            );
+                          } else {
+                            pl = SyncAndIoService.parseImportedContent(
                                   name,
                                   bodyCtrl.text,
                                   skipDuplicates: _settings.skipDuplicateImports,
                                 );
+                          }
                           setState(() => _playlists.add(pl));
                           await _persist();
                           if (ctx.mounted) Navigator.pop(ctx);
@@ -1034,9 +1064,9 @@ class _HomeShellState extends State<HomeShell> {
                                 onTap: () async {
                                   _haptic();
                                   if (_playing) {
-                                    await widget.audioHandler.pause();
+                                    await widget.audioHandler.pauseWithFade(fadeMs: _settings.fadeDurationMs);
                                   } else {
-                                    await widget.audioHandler.play();
+                                    await widget.audioHandler.playWithFade(fadeMs: _settings.fadeDurationMs, volume: _settings.volumeNorm);
                                   }
                                   setModalState(() {});
                                 },
@@ -1388,6 +1418,56 @@ class _HomeShellState extends State<HomeShell> {
           ],
         ),
         const SizedBox(height: 16),
+        if (_history.isNotEmpty) ...[
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text('Recently Played', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+              Text('${_history.length} played', style: const TextStyle(fontSize: 11, color: MatrixTheme.textMuted)),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 146,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: _history.length.clamp(0, 15),
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              itemBuilder: (_, i) {
+                final ht = _history[i];
+                return PressScaleCard(
+                  onTap: () {
+                    _qm.jumpToSongPreservingQueue(ht);
+                    _playCurrentFromQm();
+                  },
+                  child: SizedBox(
+                    width: 102,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(14),
+                          child: ht.artworkUrl != null
+                              ? Image.network(ht.artworkUrl!, width: 102, height: 102, fit: BoxFit.cover)
+                              : Container(
+                                  width: 102,
+                                  height: 102,
+                                  color: MatrixTheme.surface,
+                                  child: Icon(Icons.music_note_rounded, color: accent, size: 32),
+                                ),
+                        ),
+                        const SizedBox(height: 5),
+                        Text(ht.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                        Text(ht.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: MatrixTheme.textMuted)),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 16),
+        ],
         if (_loadingCatalog)
           Column(
             children: const [
@@ -1823,6 +1903,7 @@ class _HomeShellState extends State<HomeShell> {
           widget.audioHandler.player.setSpeed(_settings.playbackSpeed);
           widget.audioHandler.player.setVolume(_settings.volumeNorm);
           widget.audioHandler.setLoudnessBoostDb(_settings.loudnessBoostDb);
+          widget.audioHandler.setSkipSilenceLive(_settings.skipSilence);
           widget.audioHandler.applyEqPreset(
             _settings.eqPreset,
             customPresets: _settings.customEqPresets,
@@ -1960,7 +2041,7 @@ class _HomeShellState extends State<HomeShell> {
                                     ),
                                     IconButton(
                                       visualDensity: _settings.miniPlayerStyle == 'compact' ? VisualDensity.compact : VisualDensity.standard,
-                                      onPressed: () => _playing ? widget.audioHandler.pause() : widget.audioHandler.play(),
+                                      onPressed: () => _playing ? widget.audioHandler.pauseWithFade(fadeMs: _settings.fadeDurationMs) : widget.audioHandler.playWithFade(fadeMs: _settings.fadeDurationMs, volume: _settings.volumeNorm),
                                       icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 28),
                                     ),
                                     IconButton(

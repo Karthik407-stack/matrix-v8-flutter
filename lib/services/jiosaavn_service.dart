@@ -273,8 +273,83 @@ class JioSaavnService {
     }
   }
 
+  static bool _isJunkTitle(String title) {
+    final l = title.toLowerCase();
+    const junk = [
+      'karaoke',
+      'lo-fi',
+      'lofi',
+      'slowed',
+      'reverb',
+      '8d',
+      'ringtone',
+      'dialogue',
+      'mashup',
+      'status',
+      'whatsapp',
+      'cover version',
+      'instrumental version',
+      'bgm mix',
+    ];
+    return junk.any(l.contains);
+  }
+
+  /// Fetches REAL official movie/music albums matching selected languages × artists/directors
+  /// (filtering out karaoke/lo-fi/cover/status junk).
+  static Future<List<AlbumItem>> getPersonalizedAlbums({
+    required List<String> languages,
+    required List<String> artists,
+    String sortOrder = 'newest',
+  }) async {
+    final safeLangs = languages.isEmpty ? ['Telugu'] : languages;
+    final allowedLower = safeLangs.map((l) => l.toLowerCase()).toSet();
+    final seenIds = <String>{};
+    final out = <AlbumItem>[];
+
+    Future<void> runAlbumQuery(String q, String fallbackLang) async {
+      try {
+        final hits = await searchAlbums(q, fallbackLanguage: fallbackLang);
+        for (final alb in hits) {
+          if (seenIds.contains(alb.id)) continue;
+          if (_isJunkTitle(alb.title)) continue;
+          final aLang = alb.language.toLowerCase();
+          if (allowedLower.isNotEmpty &&
+              !allowedLower.contains('all') &&
+              !allowedLower.contains(aLang)) {
+            continue;
+          }
+          seenIds.add(alb.id);
+          out.add(alb);
+        }
+      } catch (_) {}
+    }
+
+    if (artists.isNotEmpty) {
+      final futures = <Future<void>>[];
+      for (final artist in artists.take(6)) {
+        for (final lang in safeLangs.take(3)) {
+          futures.add(runAlbumQuery('$artist $lang', lang));
+        }
+      }
+      await Future.wait(futures);
+    } else {
+      final futures = safeLangs
+          .take(4)
+          .map((lang) => runAlbumQuery('$lang movie 2025 2026', lang))
+          .toList();
+      await Future.wait(futures);
+    }
+
+    if (sortOrder == 'oldest') {
+      out.sort((a, b) => a.year.compareTo(b.year));
+    } else {
+      out.sort((a, b) => b.year.compareTo(a.year));
+    }
+    return out;
+  }
+
   /// Fetches personalized Home tracks matching ALL selected languages × ALL selected artists/directors,
-  /// sorted newest → oldest (or oldest / popular).
+  /// filtering out covers/karaoke/lo-fi junk and sorting newest → oldest.
   static Future<List<Track>> getPersonalizedFeed({
     required List<String> languages,
     required List<String> artists,
@@ -295,6 +370,8 @@ class JioSaavnService {
         );
         for (final t in hits) {
           if (seenIds.contains(t.id)) continue;
+          if (_isJunkTitle(t.title) || _isJunkTitle(t.album)) continue;
+          if (t.durationSec > 0 && t.durationSec < 90) continue; // skip short teasers/ringtones
           final tLang = t.language.toLowerCase();
           if (allowedLower.isNotEmpty &&
               !allowedLower.contains('all') &&
@@ -308,19 +385,18 @@ class JioSaavnService {
     }
 
     if (artists.isNotEmpty) {
-      // Cross-product: e.g. Tamil + Telugu with Anirudh => searches BOTH Anirudh Tamil and Anirudh Telugu!
-      final limitedArtists = artists.take(8).toList();
+      final limitedArtists = artists.take(6).toList();
       final futures = <Future<void>>[];
       for (final artist in limitedArtists) {
-        for (final lang in safeLangs.take(4)) {
-          futures.add(runQuery('$artist $lang', lang));
+        for (final lang in safeLangs.take(3)) {
+          futures.add(runQuery('$artist $lang movie songs', lang));
         }
       }
       await Future.wait(futures);
     } else {
       final futures = safeLangs
-          .take(5)
-          .map((lang) => runQuery('latest $lang hits 2026', lang))
+          .take(4)
+          .map((lang) => runQuery('$lang superhit movie songs', lang))
           .toList();
       await Future.wait(futures);
     }
@@ -330,7 +406,6 @@ class JioSaavnService {
     } else if (sortOrder == 'oldest') {
       out.sort((a, b) => a.year.compareTo(b.year));
     } else {
-      // Default: newest → oldest, tie-break by playCount
       out.sort((a, b) {
         final y = b.year.compareTo(a.year);
         if (y != 0) return y;
@@ -340,7 +415,7 @@ class JioSaavnService {
     return out;
   }
 
-  /// Auto-matches an imported track (e.g., from Spotify CSV/TXT/HTTP) to a playable JioSaavn stream.
+  /// Auto-matches an imported track (e.g., from Spotify CSV/TXT/HTTP or link) to a playable JioSaavn stream.
   static Future<Track?> matchImportedTrack(
     Track seed, {
     String preferredQuality = '160kbps',

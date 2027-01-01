@@ -128,6 +128,7 @@ class SyncAndIoService {
     required String password,
     bool register = false,
   }) async {
+    final cleanId = email.trim().toLowerCase();
     final cleanBase = backendUrl.trim().replaceAll(RegExp(r'/$'), '');
     final endpoint = register ? '/api/auth/register' : '/api/auth/login';
     final uri = Uri.parse('$cleanBase$endpoint');
@@ -135,25 +136,31 @@ class SyncAndIoService {
         .post(
           uri,
           headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'email': email.trim().toLowerCase(), 'password': password}),
+          // Send identifier + email + username so any backend field name matches cleanly!
+          body: jsonEncode({
+            'identifier': cleanId,
+            'email': cleanId,
+            'username': cleanId.split('@').first,
+            'password': password,
+          }),
         )
-        .timeout(const Duration(seconds: 18));
+        .timeout(const Duration(seconds: 65));
 
-    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    Map<String, dynamic> data = {};
+    try {
+      data = jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (_) {}
+
     if (res.statusCode >= 400 || data['error'] != null) {
-      // Fallback: if login says user not found, try auto-register once
-      if (!register && res.statusCode == 404) {
-        return loginWithBackend(
-          backendUrl: backendUrl,
-          email: email,
-          password: password,
-          register: true,
-        );
-      }
-      throw Exception((data['error'] ?? 'Auth failed (${res.statusCode})').toString());
+      throw Exception((data['error'] ?? 'Auth failed (HTTP ${res.statusCode})').toString());
     }
-    final userId = (data['userId'] ?? data['id'] ?? email.trim().toLowerCase()).toString();
-    await saveAuth(email.trim().toLowerCase(), userId);
+    final userObj = data['user'];
+    final userId = (data['userId'] ??
+            data['id'] ??
+            (userObj is Map ? (userObj['id'] ?? userObj['_id'] ?? userObj['email']) : null) ??
+            cleanId)
+        .toString();
+    await saveAuth(cleanId, userId);
     return userId;
   }
 
