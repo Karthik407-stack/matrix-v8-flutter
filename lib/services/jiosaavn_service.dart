@@ -198,7 +198,43 @@ class JioSaavnService {
     String preferredQuality = '320kbps',
   }) async {
     try {
-      final raw = await _client.album.detailsById(albumId);
+      dynamic raw;
+      try {
+        raw = await (_client as dynamic).albums.detailsById(albumId);
+      } catch (_) {
+        try {
+          raw = await (_client as dynamic).album.detailsById(albumId);
+        } catch (_) {
+          raw = null;
+        }
+      }
+      if (raw == null && fallback != null && fallback.title.isNotEmpty) {
+        final byName = await searchTracks(
+          fallback.title,
+          language: fallback.language,
+          preferredQuality: preferredQuality,
+        );
+        final target = fallback.title.toLowerCase().trim();
+        final matched = byName
+            .where((t) =>
+                t.album.toLowerCase().contains(target) ||
+                target.contains(t.album.toLowerCase()))
+            .toList();
+        final finalTracks = matched.isNotEmpty ? matched : byName;
+        return AlbumItem(
+          id: albumId,
+          title: fallback.title,
+          type: finalTracks.length <= 2 ? 'Single' : (finalTracks.length <= 5 ? 'EP' : 'Album'),
+          language: fallback.language,
+          year: fallback.year,
+          creditsLine: fallback.creditsLine.isNotEmpty
+              ? fallback.creditsLine
+              : finalTracks.take(3).map((t) => t.artist).toSet().join(' • '),
+          artworkUrl: fallback.artworkUrl ?? (finalTracks.isNotEmpty ? finalTracks.first.artworkUrl : null),
+          tracks: finalTracks,
+        );
+      }
+      if (raw == null) return fallback;
       final d = raw as dynamic;
       final songsList = (d.songs as List?) ?? [];
       final tracks = <Track>[];
