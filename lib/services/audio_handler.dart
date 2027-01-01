@@ -5,9 +5,10 @@ import 'package:just_audio/just_audio.dart';
 import '../models/models.dart';
 
 /// Real native Android background AudioHandler backed by just_audio + audio_service
-/// with a native AndroidEqualizer wired into the AudioPipeline (screen-off safe!).
+/// with native AndroidEqualizer + AndroidLoudnessEnhancer wired into the AudioPipeline.
 class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
   final AndroidEqualizer? equalizer;
+  final AndroidLoudnessEnhancer? loudnessEnhancer;
   late final AudioPlayer player;
 
   final void Function()? onTrackCompleted;
@@ -15,7 +16,6 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
   final void Function()? onSkipPrevious;
   final void Function(String msg)? onLog;
 
-  /// Normalized 5-band curves (in dB, scaled dynamically to each device's min/max dB range).
   static const Map<String, List<double>> presetCurves = {
     'Flat': [0, 0, 0, 0, 0],
     'Bass Boost': [7, 4, 0, -1, 0],
@@ -33,6 +33,7 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
 
   MatrixAudioHandler._internal({
     required this.equalizer,
+    required this.loudnessEnhancer,
     required this.player,
     this.onTrackCompleted,
     this.onSkipNext,
@@ -50,14 +51,16 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
   }) {
     final isAndroid = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
     final eq = isAndroid ? AndroidEqualizer() : null;
-    final audioPlayer = eq != null
+    final loud = isAndroid ? AndroidLoudnessEnhancer() : null;
+    final audioPlayer = (eq != null && loud != null)
         ? AudioPlayer(
-            audioPipeline: AudioPipeline(androidAudioEffects: [eq]),
+            audioPipeline: AudioPipeline(androidAudioEffects: [eq, loud]),
           )
         : AudioPlayer();
 
     return MatrixAudioHandler._internal(
       equalizer: eq,
+      loudnessEnhancer: loud,
       player: audioPlayer,
       onTrackCompleted: onTrackCompleted,
       onSkipNext: onSkipNext,
@@ -120,17 +123,28 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
     if (eq == null) return;
     try {
       await eq.setEnabled(enabled);
-    } catch (e) {
-      onLog?.call('EQ toggle error: $e');
-    }
+    } catch (_) {}
   }
 
-  Future<void> applyEqPreset(String presetName) async {
+  Future<void> setLoudnessBoostDb(double db) async {
+    final loud = loudnessEnhancer;
+    if (loud == null) return;
+    try {
+      await loud.setEnabled(db > 0.1);
+      await loud.setTargetGain(db.clamp(0.0, 12.0));
+    } catch (_) {}
+  }
+
+  Future<void> applyEqPreset(
+    String presetName, {
+    Map<String, List<double>> customPresets = const {},
+    double bassBoost = 0.0,
+  }) async {
     final eq = equalizer;
     if (eq == null) return;
     try {
-      final curve = presetCurves[presetName] ?? presetCurves['Flat']!;
-      await eq.setEnabled(presetName != 'Flat');
+      final curve = customPresets[presetName] ?? presetCurves[presetName] ?? presetCurves['Flat']!;
+      await eq.setEnabled(presetName != 'Flat' || bassBoost > 0.2);
       final params = await eq.parameters;
       final bands = params.bands;
       if (bands.isEmpty) return;
@@ -139,14 +153,14 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
         final mappedIdx = bands.length == 1
             ? 0
             : ((i / (bands.length - 1)) * (curve.length - 1)).round();
-        final desiredDb = curve[mappedIdx.clamp(0, curve.length - 1)];
+        var desiredDb = curve[mappedIdx.clamp(0, curve.length - 1)];
+        if (i == 0) desiredDb += bassBoost * 0.8;
+        if (i == 1) desiredDb += bassBoost * 0.4;
         final clamped = desiredDb.clamp(params.minDecibels, params.maxDecibels);
         await bands[i].setGain(clamped);
       }
-      onLog?.call('Native EQ applied: $presetName (${bands.length} bands)');
-    } catch (e) {
-      onLog?.call('EQ preset "$presetName" pending audio load: $e');
-    }
+      onLog?.call('EQ applied: $presetName (${bands.length} bands)');
+    } catch (_) {}
   }
 
   Future<void> setBandGain(int bandIndex, double gainDb) async {
@@ -158,16 +172,29 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
       if (bandIndex < 0 || bandIndex >= params.bands.length) return;
       final clamped = gainDb.clamp(params.minDecibels, params.maxDecibels);
       await params.bands[bandIndex].setGain(clamped);
-    } catch (e) {
-      onLog?.call('EQ band update error: $e');
+    } catch (_) {}
+  }
+
+  Future<List<double>> readCurrentGains() async {
+    final eq = equalizer;
+    if (eq == null) return [0, 0, 0, 0, 0];
+    try {
+      final params = await eq.parameters;
+      return params.bands.map((b) => b.gain).toList();
+    } catch (_) {
+      return [0, 0, 0, 0, 0];
     }
   }
 
-  Future<void> playTrack(
+  Future<bool> playTrack(
     Track track, {
     double speed = 1.0,
     double volume = 1.0,
     String? eqPreset,
+    Map<String, List<double>> customPresets = const {},
+    double bassBoost = 0.0,
+    double loudnessBoostDb = 0.0,
+    bool skipSilence = false,
   }) async {
     try {
       mediaItem.add(
@@ -183,27 +210,33 @@ class MatrixAudioHandler extends BaseAudioHandler with SeekHandler {
         ),
       );
 
-      await player.setSpeed(speed);
+      await player.setSpeed(speed.clamp(0.5, 2.0));
       await player.setVolume(volume.clamp(0.0, 1.0));
+      try {
+        await player.setSkipSilenceEnabled(skipSilence);
+      } catch (_) {}
 
       if (track.isLocal) {
-        onLog?.call('Playing local file: ${track.title}');
+        onLog?.call('Playing local: ${track.title}');
         await player.setFilePath(track.localPath!);
       } else if (track.streamUrl != null && track.streamUrl!.startsWith('http')) {
         onLog?.call('Streaming (${track.source}): ${track.title}');
         await player.setUrl(track.streamUrl!);
       } else {
-        onLog?.call('No playable audio source for "${track.title}".');
-        return;
+        onLog?.call('Unmatched track (no stream yet): ${track.title}');
+        return false;
       }
 
       if (eqPreset != null) {
-        await applyEqPreset(eqPreset);
+        await applyEqPreset(eqPreset, customPresets: customPresets, bassBoost: bassBoost);
       }
+      await setLoudnessBoostDb(loudnessBoostDb);
 
       await player.play();
+      return true;
     } catch (e) {
       onLog?.call('Playback error on "${track.title}": $e');
+      return false;
     }
   }
 

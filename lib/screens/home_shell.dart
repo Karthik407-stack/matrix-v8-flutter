@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -9,9 +10,14 @@ import '../models/models.dart';
 import '../services/audio_handler.dart';
 import '../services/audius_service.dart';
 import '../services/jiosaavn_service.dart';
+import '../services/local_scanner_service.dart';
 import '../services/queue_manager.dart';
 import '../services/sync_and_io_service.dart';
 import '../theme/matrix_theme.dart';
+import '../widgets/matrix_animations.dart';
+import 'auth_and_taste_screens.dart';
+import 'playlist_detail_screen.dart';
+import 'settings_view.dart';
 
 class HomeShell extends StatefulWidget {
   final MatrixAudioHandler audioHandler;
@@ -26,31 +32,33 @@ class _HomeShellState extends State<HomeShell> {
   MatrixSettings _settings = MatrixSettings();
   List<PlaylistItem> _playlists = [];
   Set<String> _likedIds = {};
+  List<Track> _history = [];
   List<Track> _catalogTracks = [];
   List<AlbumItem> _albums = [];
-  List<Track> _searchResults = [];
+  List<AlbumItem> _searchAlbums = [];
+  List<Track> _searchSongs = [];
   List<String> _logs = [];
 
   String? _userEmail;
   String? _userId;
-  String _activeFilter = 'All';
   String _searchSource = 'jiosaavn';
-  String _settingsQuery = '';
+  String _searchFilter = 'all'; // 'all', 'albums', 'songs'
   String _activeLyrics = '';
+  String _bgStatus = '';
   int _tabIndex = 0;
+  bool _booting = true;
   bool _loadingCatalog = false;
   bool _searching = false;
   bool _playing = false;
+  int _autoSkipCount = 0;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
-  Timer? _sleepTimer;
   StreamSubscription? _posSub;
   StreamSubscription? _durSub;
   StreamSubscription? _playSub;
   StreamSubscription? _stateSub;
 
   final _searchCtrl = TextEditingController();
-  final _settingsSearchCtrl = TextEditingController();
 
   @override
   void initState() {
@@ -64,20 +72,37 @@ class _HomeShellState extends State<HomeShell> {
     final liked = await SyncAndIoService.loadLikedIds();
     final auth = await SyncAndIoService.loadAuth();
     final logs = await SyncAndIoService.loadLogs();
+    final hist = await SyncAndIoService.loadHistory();
 
-    setState(() {
-      _settings = s;
-      _playlists = pls;
-      _likedIds = liked;
-      _userEmail = auth['email'];
-      _userId = auth['userId'];
-      _logs = logs;
-      if (_playlists.isEmpty) {
-        _playlists = [
-          PlaylistItem(id: 'pl_favorites', name: 'My Playlist'),
-        ];
-      }
-    });
+    final hasLocalFolder = pls.any((p) => p.isSystemLocal || p.id == 'pl_local_audio');
+    if (!hasLocalFolder) {
+      pls.insert(
+        0,
+        PlaylistItem(
+          id: 'pl_local_audio',
+          name: 'LOCAL AUDIO',
+          isSystemLocal: true,
+        ),
+      );
+    }
+
+    int startTab = 0;
+    if (s.startupTab == 'search') startTab = 1;
+    if (s.startupTab == 'library') startTab = 2;
+
+    if (mounted) {
+      setState(() {
+        _settings = s;
+        _playlists = pls;
+        _likedIds = liked;
+        _userEmail = auth['email'];
+        _userId = auth['userId'];
+        _logs = logs;
+        _history = hist;
+        _tabIndex = startTab;
+        _booting = false;
+      });
+    }
 
     final p = widget.audioHandler.player;
     _posSub = p.positionStream.listen((d) {
@@ -95,18 +120,21 @@ class _HomeShellState extends State<HomeShell> {
       }
     });
 
-    await _loadTrendingCatalog();
+    if (s.authGateCompleted && s.tasteCompleted) {
+      unawaited(_loadPersonalizedHome());
+      if (s.autoScanLocalOnLaunch) {
+        unawaited(_scanLocalAudioSilent());
+      }
+    }
   }
 
   @override
   void dispose() {
-    _sleepTimer?.cancel();
     _posSub?.cancel();
     _durSub?.cancel();
     _playSub?.cancel();
     _stateSub?.cancel();
     _searchCtrl.dispose();
-    _settingsSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -148,56 +176,141 @@ class _HomeShellState extends State<HomeShell> {
     await SyncAndIoService.saveSettings(_settings);
     await SyncAndIoService.savePlaylists(_playlists);
     await SyncAndIoService.saveLikedIds(_likedIds);
-    if (_userId != null && _userId!.isNotEmpty) {
-      try {
-        await SyncAndIoService.syncToCloud(
+    await SyncAndIoService.saveHistory(_history);
+
+    if (_settings.backgroundCloudSync && _userId != null && _userId!.isNotEmpty) {
+      unawaited(
+        SyncAndIoService.syncToCloud(
           backendUrl: _settings.backendUrl,
           userId: _userId!,
           settings: _settings,
-          playlists: _playlists,
+          playlists: _playlists.where((p) => !p.isSystemLocal).toList(),
           likedIds: _likedIds,
-        );
-      } catch (e) {
-        _log('Cloud sync deferred: $e');
-      }
+        ).catchError((e) {
+          _log('Background cloud sync deferred: $e');
+        }),
+      );
     }
   }
 
-  Future<void> _loadTrendingCatalog() async {
+  bool _requireSignIn(String actionLabel) {
+    if (_userId != null && _userId!.isNotEmpty && !_settings.isGuest) {
+      return true;
+    }
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1D1917),
+        title: const Text('Sign In Required'),
+        content: Text(
+          'To $actionLabel, please sign in with your Matrix account so your playlists stay saved permanently.',
+          style: const TextStyle(color: MatrixTheme.textMuted),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: MatrixTheme.accentOf(_settings),
+              foregroundColor: Colors.black,
+            ),
+            onPressed: () {
+              Navigator.pop(ctx);
+              _openLoginDialog();
+            },
+            child: const Text('Sign In'),
+          ),
+        ],
+      ),
+    );
+    return false;
+  }
+
+  Future<void> _scanLocalAudioSilent({bool notifyUser = false}) async {
+    try {
+      final granted = await LocalScannerService.requestAudioPermission();
+      if (!granted) {
+        if (notifyUser) _toast('Allow audio permission in phone settings to scan MP3s');
+        _log('Local audio permission not granted');
+        return;
+      }
+      if (mounted) setState(() => _bgStatus = 'Scanning LOCAL AUDIO...');
+      final found = await LocalScannerService.scanLocalAudio(_settings);
+      if (!mounted) return;
+      setState(() {
+        final idx = _playlists.indexWhere((p) => p.isSystemLocal || p.id == 'pl_local_audio');
+        if (idx >= 0) {
+          _playlists[idx].tracks
+            ..clear()
+            ..addAll(found);
+        } else {
+          _playlists.insert(
+            0,
+            PlaylistItem(
+              id: 'pl_local_audio',
+              name: 'LOCAL AUDIO',
+              tracks: found,
+              isSystemLocal: true,
+            ),
+          );
+        }
+        _bgStatus = '';
+      });
+      await _persist();
+      if (notifyUser) _toast('Found ${found.length} local audio file(s) in LOCAL AUDIO');
+      _log('LOCAL AUDIO scan complete: ${found.length} files');
+    } catch (e) {
+      if (mounted) setState(() => _bgStatus = '');
+      _log('LOCAL AUDIO scan error: $e');
+    }
+  }
+
+  Future<void> _loadPersonalizedHome() async {
+    if (!mounted) return;
     setState(() => _loadingCatalog = true);
     try {
-      List<Track> list = [];
-      try {
-        list = await JioSaavnService.getTrendingByLanguage(_settings.language);
-      } catch (e) {
-        _log('JioSaavn trending fallback to Audius: $e');
-      }
+      var list = await JioSaavnService.getPersonalizedFeed(
+        languages: _settings.selectedLanguages,
+        artists: _settings.selectedArtists,
+        sortOrder: _settings.homeSortOrder,
+        preferredQuality: _settings.streamQuality,
+      );
       if (list.isEmpty) {
         list = await AudiusService.getTrending(limit: 24);
       }
+
       final grouped = <String, List<Track>>{};
       for (final t in list) {
-        grouped.putIfAbsent(t.album.isEmpty ? 'Trending Mix' : t.album, () => []).add(t);
+        final key = (t.album.isNotEmpty && t.album != 'Single') ? t.album : '${t.artist} Mix';
+        grouped.putIfAbsent(key, () => []).add(t);
       }
+
       final builtAlbums = grouped.entries.map((e) {
+        final first = e.value.first;
         return AlbumItem(
-          id: 'alb_${e.key.toLowerCase().replaceAll(' ', '_')}',
+          id: 'alb_${e.key.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_')}',
           title: e.key,
-          type: e.value.length > 3 ? 'Mix' : 'EP',
-          language: _settings.language,
-          year: 2026,
+          type: e.value.length <= 2 ? 'Single' : (e.value.length <= 5 ? 'EP' : 'Album'),
+          language: first.language,
+          year: first.year,
           creditsLine: e.value.take(3).map((t) => t.artist).toSet().join(' • '),
-          artworkUrl: e.value.first.artworkUrl,
+          artworkUrl: first.artworkUrl,
           tracks: e.value,
         );
       }).toList();
 
+      if (_settings.homeSortOrder == 'newest') {
+        builtAlbums.sort((a, b) => b.year.compareTo(a.year));
+      } else if (_settings.homeSortOrder == 'oldest') {
+        builtAlbums.sort((a, b) => a.year.compareTo(b.year));
+      }
+
+      if (!mounted) return;
       setState(() {
         _catalogTracks = list;
         _albums = builtAlbums;
       });
     } catch (e) {
-      _log('Catalog load failed: $e');
+      _log('Home feed load failed: $e');
     } finally {
       if (mounted) setState(() => _loadingCatalog = false);
     }
@@ -208,13 +321,37 @@ class _HomeShellState extends State<HomeShell> {
     if (t == null) return;
     _activeLyrics = '';
     setState(() {});
-    await widget.audioHandler.playTrack(
+
+    final ok = await widget.audioHandler.playTrack(
       t,
       speed: _settings.playbackSpeed,
       volume: _settings.volumeNorm,
       eqPreset: _settings.eqPreset,
+      customPresets: _settings.customEqPresets,
+      bassBoost: _settings.bassBoost,
+      loudnessBoostDb: _settings.loudnessBoostDb,
+      skipSilence: _settings.skipSilence,
     );
-    _log('Now playing: ${t.title} (${t.source})');
+
+    if (!ok) {
+      if (_settings.autoSkipUnplayable && _autoSkipCount < 5 && _qm.upcoming.isNotEmpty) {
+        _autoSkipCount++;
+        await _handleTrackCompleted();
+      } else {
+        _autoSkipCount = 0;
+        _toast('Track not playable yet (matching in background)');
+      }
+      return;
+    }
+
+    _autoSkipCount = 0;
+    if (_settings.saveListeningHistory && !_settings.incognitoMode) {
+      _history.removeWhere((x) => x.id == t.id);
+      _history.insert(0, t);
+      if (_history.length > 100) _history.removeRange(100, _history.length);
+      unawaited(SyncAndIoService.saveHistory(_history));
+    }
+
     final lyr = await AudiusService.fetchLyrics(t.title, t.artist);
     if (mounted && _qm.currentTrack?.id == t.id && lyr != null) {
       setState(() => _activeLyrics = lyr);
@@ -243,48 +380,34 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
-  Future<void> _pickLocalAudioFiles() async {
-    _haptic();
-    final res = await FilePicker.platform.pickFiles(
-      type: FileType.audio,
-      allowMultiple: true,
-    );
-    if (res == null || res.files.isEmpty) return;
-    final added = <Track>[];
-    for (final f in res.files) {
-      if (f.path == null) continue;
-      added.add(
-        Track(
-          id: 'loc_${DateTime.now().millisecondsSinceEpoch}_${added.length}',
-          title: f.name.replaceAll(RegExp(r'\.(mp3|m4a|flac|wav|ogg)$', caseSensitive: false), ''),
-          artist: 'Local Device',
-          album: 'Offline Library',
-          localPath: f.path,
-          source: 'local',
-        ),
-      );
-    }
-    if (added.isEmpty) return;
+  Future<void> _runSearch(String raw) async {
+    final q = raw.trim();
+    if (q.isEmpty) return;
     setState(() {
-      final pl = _playlists.first;
-      pl.tracks.addAll(added);
+      _searching = true;
+      _searchAlbums = [];
+      _searchSongs = [];
     });
-    await _persist();
-    _toast('Added ${added.length} offline song(s) to ${_playlists.first.name}');
-    if (_qm.currentTrack == null) {
-      _qm.startPlaylist(_playlists.first, startIndex: _playlists.first.tracks.length - added.length);
-      await _playCurrentFromQm();
-    }
-  }
-
-  Future<void> _runSearch(String q) async {
-    if (q.trim().isEmpty) return;
-    setState(() => _searching = true);
     try {
-      final list = _searchSource == 'jiosaavn'
-          ? await JioSaavnService.searchTracks(q, language: _settings.language)
-          : await AudiusService.searchTracks(q);
-      setState(() => _searchResults = list);
+      if (_searchSource == 'jiosaavn') {
+        final results = await Future.wait([
+          JioSaavnService.searchAlbums(q, fallbackLanguage: _settings.language),
+          JioSaavnService.searchTracks(
+            q,
+            language: _settings.language,
+            preferredQuality: _settings.streamQuality,
+          ),
+        ]);
+        if (!mounted) return;
+        setState(() {
+          _searchAlbums = results[0] as List<AlbumItem>;
+          _searchSongs = results[1] as List<Track>;
+        });
+      } else {
+        final tracks = await AudiusService.searchTracks(q);
+        if (!mounted) return;
+        setState(() => _searchSongs = tracks);
+      }
     } catch (e) {
       _toast('Search error: $e');
       _log('Search error: $e');
@@ -293,19 +416,220 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
-  void _toggleLike(Track t) {
+  Future<void> _openAlbumDetail(AlbumItem album) async {
     _haptic();
-    setState(() {
-      if (_likedIds.contains(t.id)) {
-        _likedIds.remove(t.id);
-      } else {
-        _likedIds.add(t.id);
+    AlbumItem full = album;
+    if (album.tracks.isEmpty) {
+      setState(() => _bgStatus = 'Loading ${album.title}...');
+      final loaded = await JioSaavnService.getAlbumDetails(
+        album.id,
+        fallback: album,
+        preferredQuality: _settings.streamQuality,
+      );
+      if (mounted) setState(() => _bgStatus = '');
+      if (loaded != null) full = loaded;
+    }
+    if (!mounted) return;
+
+    final accent = MatrixTheme.accentOf(_settings);
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => Container(
+          decoration: BoxDecoration(gradient: MatrixTheme.backgroundGradient(_settings)),
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            appBar: AppBar(title: Text(full.title), backgroundColor: Colors.transparent),
+            body: ListView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 120),
+              children: [
+                Row(
+                  children: [
+                    Hero(
+                      tag: 'alb_${full.id}',
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(18),
+                        child: full.artworkUrl != null
+                            ? Image.network(full.artworkUrl!, width: 118, height: 118, fit: BoxFit.cover)
+                            : Container(width: 118, height: 118, color: MatrixTheme.surface, child: const Icon(Icons.album, size: 48)),
+                      ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(full.type.toUpperCase(), style: TextStyle(color: accent, fontSize: 11, fontWeight: FontWeight.w800)),
+                          Text(full.title, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                          const SizedBox(height: 4),
+                          Text(full.creditsLine, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
+                          Text('${full.year} • ${full.tracks.length} songs, ${full.formattedTotalDuration}', style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: Colors.black),
+                      onPressed: full.tracks.isEmpty
+                          ? null
+                          : () {
+                              _qm.startAlbum(full, startIndex: 0);
+                              _playCurrentFromQm();
+                              _openNowPlaying();
+                            },
+                      icon: const Icon(Icons.play_arrow_rounded),
+                      label: const Text('Play Album'),
+                    ),
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: full.tracks.isEmpty
+                          ? null
+                          : () {
+                              _qm.startAlbum(full, startIndex: 0, shuffle: true);
+                              _playCurrentFromQm();
+                              _openNowPlaying();
+                            },
+                      icon: const Icon(Icons.shuffle_rounded),
+                      label: const Text('Shuffle'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                if (full.tracks.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text('No songs returned for this album.', textAlign: TextAlign.center, style: TextStyle(color: MatrixTheme.textMuted)),
+                  ),
+                ...full.tracks.asMap().entries.map((entry) {
+                  final idx = entry.key;
+                  final t = entry.value;
+                  final liked = _likedIds.contains(t.id);
+                  return ListTile(
+                    leading: Text('${idx + 1}', style: const TextStyle(color: MatrixTheme.textMuted)),
+                    title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(
+                      '${t.artist}${_settings.showSongCredits ? ' • ${t.year}' : ''}',
+                      style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12),
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (liked) Icon(Icons.check_circle, color: accent, size: 18),
+                        const SizedBox(width: 8),
+                        Text(t.formattedDuration, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
+                      ],
+                    ),
+                    onTap: () {
+                      _qm.startAlbum(full, startIndex: idx);
+                      _playCurrentFromQm();
+                    },
+                  );
+                }),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openPlaylistDetail(PlaylistItem pl) {
+    _haptic();
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PlaylistDetailScreen(
+          playlist: pl,
+          settings: _settings,
+          currentTrack: _qm.currentTrack,
+          playing: _playing,
+          likedIds: _likedIds,
+          onPlayFrom: (idx, {bool shuffle = false}) {
+            _qm.startPlaylist(pl, startIndex: idx, shuffle: shuffle);
+            _playCurrentFromQm();
+          },
+          onToggleLike: _toggleLike,
+          onReorder: (o, n) {
+            setState(() {
+              if (n > o) n--;
+              final item = pl.tracks.removeAt(o);
+              pl.tracks.insert(n, item);
+            });
+            _persist();
+          },
+          onRemove: (t) {
+            setState(() => pl.tracks.removeWhere((x) => x.id == t.id));
+            _persist();
+          },
+          onExport: (fmt) => _exportPlaylist(pl, fmt),
+          onRematchMissing: () => _bgMatchPlaylist(pl),
+          onRescanLocal: pl.isSystemLocal ? () => _scanLocalAudioSilent(notifyUser: true) : null,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _bgMatchPlaylist(PlaylistItem pl) async {
+    final total = pl.tracks.where((t) => !t.isPlayable).length;
+    if (total == 0) return;
+    var done = 0;
+    var matched = 0;
+    for (var i = 0; i < pl.tracks.length; i++) {
+      final t = pl.tracks[i];
+      if (t.isPlayable) continue;
+      if (mounted) setState(() => _bgStatus = 'Matching ${++done}/$total in ${pl.name}...');
+      final m = await JioSaavnService.matchImportedTrack(
+        t,
+        preferredQuality: _settings.matchQuality,
+      );
+      if (m != null && mounted) {
+        pl.tracks[i] = m;
+        matched++;
+        if (done % 5 == 0) {
+          setState(() {});
+          unawaited(_persist());
+        }
       }
-    });
-    _persist();
+    }
+    if (mounted) setState(() => _bgStatus = '');
+    await _persist();
+    _toast('Matched $matched of $total songs in "${pl.name}"');
+  }
+
+  Future<void> _createPlaylistDialog() async {
+    if (!_requireSignIn('create a playlist')) return;
+    final ctrl = TextEditingController();
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1D1917),
+        title: const Text('New Playlist'),
+        content: TextField(controller: ctrl, autofocus: true, decoration: const InputDecoration(hintText: 'Playlist name')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: MatrixTheme.accentOf(_settings), foregroundColor: Colors.black),
+            onPressed: () async {
+              final name = ctrl.text.trim();
+              if (name.isEmpty) return;
+              setState(() => _playlists.add(PlaylistItem(id: 'pl_${DateTime.now().millisecondsSinceEpoch}', name: name)));
+              await _persist();
+              if (ctx.mounted) Navigator.pop(ctx);
+              _toast('Created "$name"');
+            },
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _openPlaylistImportDialog() async {
+    if (!_requireSignIn('import a playlist')) return;
     final nameCtrl = TextEditingController(text: 'Imported Playlist');
     final bodyCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
@@ -314,9 +638,7 @@ class _HomeShellState extends State<HomeShell> {
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF1A1715),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-      ),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (ctx) => Padding(
         padding: EdgeInsets.fromLTRB(20, 20, 20, MediaQuery.of(ctx).viewInsets.bottom + 24),
         child: SingleChildScrollView(
@@ -325,16 +647,18 @@ class _HomeShellState extends State<HomeShell> {
             mainAxisSize: MainAxisSize.min,
             children: [
               const Text('Import Playlist (Unlimited)', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 4),
+              const Text('Supports Spotify CSV, generic CSV, TXT ("Title - Artist"), and HTTP/JSON URLs. Tracks auto-match silently in the background.', style: TextStyle(fontSize: 12, color: MatrixTheme.textMuted)),
               const SizedBox(height: 12),
               TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Playlist Name')),
               const SizedBox(height: 10),
-              TextField(controller: urlCtrl, decoration: const InputDecoration(labelText: 'HTTP / JSON / CSV URL (optional)')),
+              TextField(controller: urlCtrl, decoration: const InputDecoration(labelText: 'HTTP / HTTPS CSV or JSON URL (optional)')),
               const SizedBox(height: 10),
               TextField(
                 controller: bodyCtrl,
                 maxLines: 5,
                 decoration: const InputDecoration(
-                  labelText: 'Or paste CSV / TXT ("Title - Artist") / JSON',
+                  labelText: 'Or paste CSV / TXT / JSON',
                   alignLabelWithHint: true,
                 ),
               ),
@@ -352,7 +676,7 @@ class _HomeShellState extends State<HomeShell> {
                         if (pick != null && pick.files.isNotEmpty) {
                           final bytes = pick.files.first.bytes;
                           if (bytes != null) {
-                            bodyCtrl.text = String.fromCharCodes(bytes);
+                            bodyCtrl.text = utf8.decode(bytes, allowMalformed: true);
                           }
                         }
                       },
@@ -363,17 +687,28 @@ class _HomeShellState extends State<HomeShell> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: FilledButton(
-                      style: FilledButton.styleFrom(backgroundColor: MatrixTheme.accentAmber, foregroundColor: Colors.black),
+                      style: FilledButton.styleFrom(backgroundColor: MatrixTheme.accentOf(_settings), foregroundColor: Colors.black),
                       onPressed: () async {
                         try {
                           final name = nameCtrl.text.trim().isEmpty ? 'Imported' : nameCtrl.text.trim();
                           final pl = urlCtrl.text.trim().isNotEmpty
-                              ? await SyncAndIoService.importFromHttpUrl(name, urlCtrl.text.trim())
-                              : SyncAndIoService.parseImportedContent(name, bodyCtrl.text);
+                              ? await SyncAndIoService.importFromHttpUrl(
+                                  name,
+                                  urlCtrl.text.trim(),
+                                  skipDuplicates: _settings.skipDuplicateImports,
+                                )
+                              : SyncAndIoService.parseImportedContent(
+                                  name,
+                                  bodyCtrl.text,
+                                  skipDuplicates: _settings.skipDuplicateImports,
+                                );
                           setState(() => _playlists.add(pl));
                           await _persist();
                           if (ctx.mounted) Navigator.pop(ctx);
-                          _toast('Imported ${pl.tracks.length} songs into "${pl.name}"');
+                          _toast('Imported ${pl.tracks.length} song(s) into "${pl.name}"');
+                          if (_settings.bgAutoMatchImports && pl.tracks.any((t) => !t.isPlayable)) {
+                            unawaited(_bgMatchPlaylist(pl));
+                          }
                         } catch (e) {
                           _toast('Import failed: $e');
                         }
@@ -402,9 +737,131 @@ class _HomeShellState extends State<HomeShell> {
     await Share.shareXFiles([XFile(file.path)], text: 'Matrix playlist: ${pl.name} ($format)');
   }
 
+  Future<void> _backupAll() async {
+    final payload = const JsonEncoder.withIndent('  ').convert({
+      'settings': _settings.toJson(),
+      'playlists': _playlists.map((p) => p.toJson()).toList(),
+      'likedIds': _likedIds.toList(),
+    });
+    final f = await SyncAndIoService.writeExportFile('matrix_backup_v82.json', payload);
+    await Share.shareXFiles([XFile(f.path)], text: 'Matrix Full Backup JSON');
+  }
+
+  Future<void> _restoreAll() async {
+    try {
+      final pick = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+        withData: true,
+      );
+      if (pick == null || pick.files.isEmpty || pick.files.first.bytes == null) return;
+      final data = jsonDecode(utf8.decode(pick.files.first.bytes!, allowMalformed: true)) as Map<String, dynamic>;
+      setState(() {
+        if (data['settings'] is Map) {
+          _settings = MatrixSettings.fromJson(Map<String, dynamic>.from(data['settings'] as Map));
+        }
+        if (data['playlists'] is List) {
+          _playlists = (data['playlists'] as List)
+              .map((e) => PlaylistItem.fromJson(Map<String, dynamic>.from(e as Map)))
+              .toList();
+        }
+        if (data['likedIds'] is List) {
+          _likedIds = (data['likedIds'] as List).map((e) => e.toString()).toSet();
+        }
+      });
+      await _persist();
+      _toast('Backup restored successfully');
+    } catch (e) {
+      _toast('Restore failed: $e');
+    }
+  }
+
+  void _toggleLike(Track t) {
+    _haptic();
+    setState(() {
+      if (_likedIds.contains(t.id)) {
+        _likedIds.remove(t.id);
+      } else {
+        _likedIds.add(t.id);
+      }
+    });
+    _persist();
+  }
+
+  Future<void> _openLoginDialog() async {
+    final emailCtrl = TextEditingController(text: _userEmail ?? '');
+    final passCtrl = TextEditingController();
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1D1917),
+        title: const Text('Cloud Account Sync'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Use your email + a separate Matrix password (saved hashed in MongoDB Atlas).', style: TextStyle(fontSize: 12, color: MatrixTheme.textMuted)),
+            const SizedBox(height: 12),
+            TextField(controller: emailCtrl, decoration: const InputDecoration(labelText: 'Email')),
+            TextField(controller: passCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Separate Matrix Password')),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: MatrixTheme.accentOf(_settings), foregroundColor: Colors.black),
+            onPressed: () async {
+              try {
+                final uid = await SyncAndIoService.loginWithBackend(
+                  backendUrl: _settings.backendUrl,
+                  email: emailCtrl.text,
+                  password: passCtrl.text,
+                );
+                setState(() {
+                  _userEmail = emailCtrl.text.trim().toLowerCase();
+                  _userId = uid;
+                  _settings.isGuest = false;
+                  _settings.authGateCompleted = true;
+                });
+                await _persist();
+                if (ctx.mounted) Navigator.pop(ctx);
+                _toast('Signed in & synced to $_userEmail');
+              } catch (e) {
+                _toast('Sign-in error: $e');
+              }
+            },
+            child: const Text('Sign In'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openTasteEditor() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (ctx) => TasteOnboardingScreen(
+          settings: _settings,
+          onSaved: (langs, artists) async {
+            setState(() {
+              _settings.selectedLanguages = langs;
+              _settings.language = langs.first;
+              _settings.selectedArtists = artists;
+              _settings.tasteCompleted = true;
+            });
+            await _persist();
+            if (ctx.mounted) Navigator.pop(ctx);
+            unawaited(_loadPersonalizedHome());
+          },
+        ),
+      ),
+    );
+  }
+
   void _openNowPlaying() {
     if (_qm.currentTrack == null) return;
     _haptic();
+    final accent = MatrixTheme.accentOf(_settings);
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -431,14 +888,14 @@ class _HomeShellState extends State<HomeShell> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (track.artworkUrl != null)
+                  if (_settings.dynamicArtGlow && track.artworkUrl != null)
                     Image.network(track.artworkUrl!, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const SizedBox()),
                   Container(
                     decoration: const BoxDecoration(
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
-                        colors: [Color(0x22000000), Color(0xCC141110), Color(0xFF100E0D)],
+                        colors: [Color(0x28000000), Color(0xD8141110), Color(0xFF100E0D)],
                         stops: [0.0, 0.56, 1.0],
                       ),
                     ),
@@ -460,10 +917,30 @@ class _HomeShellState extends State<HomeShell> {
                                 style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12, fontWeight: FontWeight.w600),
                               ),
                               IconButton(
-                                onPressed: () => _openQueueSheet(),
+                                onPressed: _openQueueSheet,
                                 icon: const Icon(Icons.queue_music_rounded),
                               ),
                             ],
+                          ),
+                          const Spacer(),
+                          GestureDetector(
+                            onDoubleTap: _settings.doubleTapArtworkLike
+                                ? () {
+                                    _toggleLike(track);
+                                    setModalState(() {});
+                                  }
+                                : null,
+                            child: Hero(
+                              tag: 'now_art_${track.id}',
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(
+                                  _settings.artworkShape == 'vinyl' ? 140 : (_settings.artworkShape == 'square' ? 8 : 24),
+                                ),
+                                child: track.artworkUrl != null
+                                    ? Image.network(track.artworkUrl!, width: 250, height: 250, fit: BoxFit.cover)
+                                    : Container(width: 250, height: 250, color: MatrixTheme.surface, child: Icon(Icons.music_note_rounded, size: 72, color: accent)),
+                              ),
+                            ),
                           ),
                           const Spacer(),
                           Row(
@@ -472,9 +949,14 @@ class _HomeShellState extends State<HomeShell> {
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
+                                    Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w800)),
                                     const SizedBox(height: 4),
-                                    Text(track.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 14)),
+                                    Text(
+                                      '${track.artist}${_settings.showSourceBadges ? ' • ${track.source.toUpperCase()}' : ''}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 13),
+                                    ),
                                   ],
                                 ),
                               ),
@@ -488,20 +970,20 @@ class _HomeShellState extends State<HomeShell> {
                             ],
                           ),
                           if (_settings.showLyricsOnPlayer && firstLyricLine.isNotEmpty) ...[
-                            const SizedBox(height: 14),
+                            const SizedBox(height: 12),
                             Text(
                               firstLyricLine,
                               maxLines: 2,
                               textAlign: TextAlign.center,
-                              style: const TextStyle(color: MatrixTheme.accentAmber, fontSize: 15, fontWeight: FontWeight.w600),
+                              style: TextStyle(color: accent, fontSize: 14, fontWeight: FontWeight.w600),
                             ),
                           ],
-                          const SizedBox(height: 18),
+                          const SizedBox(height: 14),
                           SliderTheme(
                             data: SliderTheme.of(ctx).copyWith(
                               trackHeight: 3,
                               thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                              activeTrackColor: MatrixTheme.accentAmber,
+                              activeTrackColor: accent,
                               inactiveTrackColor: Colors.white24,
                               thumbColor: Colors.white,
                             ),
@@ -515,10 +997,20 @@ class _HomeShellState extends State<HomeShell> {
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
                               Text(_fmt(_position.inSeconds), style: const TextStyle(fontSize: 12, color: MatrixTheme.textMuted)),
+                              if (_settings.showUpNextPreview && _qm.upcoming.isNotEmpty)
+                                Expanded(
+                                  child: Text(
+                                    'Next: ${_qm.upcoming.first.title}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(fontSize: 11, color: MatrixTheme.textMuted),
+                                  ),
+                                ),
                               Text(_fmt(durSec.round()), style: const TextStyle(fontSize: 12, color: MatrixTheme.textMuted)),
                             ],
                           ),
-                          const SizedBox(height: 14),
+                          const SizedBox(height: 12),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
@@ -528,7 +1020,7 @@ class _HomeShellState extends State<HomeShell> {
                                   _persist();
                                   setModalState(() {});
                                 },
-                                icon: Icon(Icons.shuffle_rounded, color: _settings.shuffleEnabled ? MatrixTheme.accentAmber : Colors.white70),
+                                icon: Icon(Icons.shuffle_rounded, color: _settings.shuffleEnabled ? accent : Colors.white70),
                               ),
                               IconButton(
                                 onPressed: () async {
@@ -572,19 +1064,19 @@ class _HomeShellState extends State<HomeShell> {
                                 },
                                 icon: Icon(
                                   _settings.repeatMode == 'one' ? Icons.repeat_one_rounded : Icons.repeat_rounded,
-                                  color: _settings.repeatMode != 'off' ? MatrixTheme.accentAmber : Colors.white70,
+                                  color: _settings.repeatMode != 'off' ? accent : Colors.white70,
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 18),
+                          const SizedBox(height: 14),
                           _glassPill(
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceAround,
                               children: [
-                                _dockBtn(Icons.lyrics_outlined, 'Lyrics', () => _showLyricsSheet()),
-                                _dockBtn(Icons.equalizer_rounded, 'EQ', () => _showEqSheet()),
-                                _dockBtn(Icons.queue_music_rounded, 'Queue', () => _openQueueSheet()),
+                                _dockBtn(Icons.lyrics_outlined, 'Lyrics', _showLyricsSheet),
+                                _dockBtn(Icons.equalizer_rounded, 'EQ', _showEqSheet),
+                                _dockBtn(Icons.queue_music_rounded, 'Queue', _openQueueSheet),
                                 _dockBtn(Icons.share_outlined, 'Share', () => Share.share('${track.title} — ${track.artist} (via Matrix)')),
                               ],
                             ),
@@ -629,6 +1121,11 @@ class _HomeShellState extends State<HomeShell> {
 
   void _showEqSheet() {
     final eq = widget.audioHandler.equalizer;
+    final accent = MatrixTheme.accentOf(_settings);
+    final allPresets = [
+      ...MatrixTheme.eqGenrePresets,
+      ..._settings.customEqPresets.keys,
+    ];
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -642,22 +1139,44 @@ class _HomeShellState extends State<HomeShell> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Native Equalizer (Screen-Off Safe)', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const Expanded(child: Text('Native Equalizer (Screen-Off Safe)', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800))),
+                    TextButton(
+                      onPressed: () async {
+                        setState(() {
+                          _settings.eqPreset = 'Flat';
+                          _settings.bassBoost = 0;
+                          _settings.loudnessBoostDb = 0;
+                        });
+                        await widget.audioHandler.applyEqPreset('Flat');
+                        await widget.audioHandler.setLoudnessBoostDb(0);
+                        await _persist();
+                        setEq(() {});
+                      },
+                      child: const Text('Reset'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
-                  children: MatrixTheme.eqGenrePresets.map((preset) {
+                  children: allPresets.map((preset) {
                     final active = _settings.eqPreset == preset;
                     return ChoiceChip(
                       label: Text(preset),
                       selected: active,
-                      selectedColor: MatrixTheme.accentAmber,
+                      selectedColor: accent,
                       labelStyle: TextStyle(color: active ? Colors.black : Colors.white),
                       onSelected: (_) async {
                         _haptic();
                         setState(() => _settings.eqPreset = preset);
-                        await widget.audioHandler.applyEqPreset(preset);
+                        await widget.audioHandler.applyEqPreset(
+                          preset,
+                          customPresets: _settings.customEqPresets,
+                          bassBoost: _settings.bassBoost,
+                        );
                         await _persist();
                         setEq(() {});
                       },
@@ -666,8 +1185,7 @@ class _HomeShellState extends State<HomeShell> {
                 ),
                 if (eq != null) ...[
                   const SizedBox(height: 16),
-                  const Text('Frequency Bands', style: TextStyle(fontWeight: FontWeight.w600, color: MatrixTheme.textMuted, fontSize: 12)),
-                  const SizedBox(height: 6),
+                  const Text('Live Hardware Frequency Bands', style: TextStyle(fontWeight: FontWeight.w600, color: MatrixTheme.textMuted, fontSize: 12)),
                   FutureBuilder<AndroidEqualizerParameters>(
                     future: eq.parameters,
                     builder: (_, snap) {
@@ -696,7 +1214,7 @@ class _HomeShellState extends State<HomeShell> {
                                       value: g,
                                       min: params.minDecibels,
                                       max: params.maxDecibels,
-                                      activeColor: MatrixTheme.accentAmber,
+                                      activeColor: accent,
                                       onChanged: (v) async {
                                         await widget.audioHandler.setBandGain(i, v);
                                         setEq(() {});
@@ -713,14 +1231,14 @@ class _HomeShellState extends State<HomeShell> {
                     },
                   ),
                 ],
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
                 Text('Playback Speed: ${_settings.playbackSpeed.toStringAsFixed(2)}×'),
                 Slider(
                   value: _settings.playbackSpeed,
                   min: 0.5,
                   max: 2.0,
                   divisions: 15,
-                  activeColor: MatrixTheme.accentAmber,
+                  activeColor: accent,
                   onChanged: (v) {
                     setState(() => _settings.playbackSpeed = v);
                     widget.audioHandler.player.setSpeed(v);
@@ -737,6 +1255,7 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   void _openQueueSheet() {
+    final accent = MatrixTheme.accentOf(_settings);
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -752,7 +1271,7 @@ class _HomeShellState extends State<HomeShell> {
               children: [
                 Row(
                   children: [
-                    Icon(_qm.playlistLocked ? Icons.lock_rounded : Icons.queue_music_rounded, size: 18, color: MatrixTheme.accentAmber),
+                    Icon(_qm.playlistLocked ? Icons.lock_rounded : Icons.queue_music_rounded, size: 18, color: accent),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
@@ -773,7 +1292,10 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                     child: Row(
                       children: [
-                        const Icon(Icons.graphic_eq_rounded, color: MatrixTheme.accentAmber),
+                        if (_settings.pulsingEqBars)
+                          PulsingEqBars(color: accent, playing: _playing, height: 15)
+                        else
+                          Icon(Icons.graphic_eq_rounded, color: accent),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
@@ -788,7 +1310,7 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                   ),
                 const SizedBox(height: 14),
-                const Text('Next in Queue', style: TextStyle(color: MatrixTheme.textMuted, fontWeight: FontWeight.w600, fontSize: 12)),
+                const Text('Next in Queue (drag to reorder)', style: TextStyle(color: MatrixTheme.textMuted, fontWeight: FontWeight.w600, fontSize: 12)),
                 const SizedBox(height: 8),
                 Expanded(
                   child: ReorderableListView.builder(
@@ -821,154 +1343,87 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  void _openAlbumDetail(AlbumItem album) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => Scaffold(
-          backgroundColor: MatrixTheme.bgDark,
-          appBar: AppBar(title: Text(album.title), backgroundColor: Colors.transparent),
-          body: ListView(
-            padding: const EdgeInsets.all(20),
-            children: [
-              Row(
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(18),
-                    child: album.artworkUrl != null
-                        ? Image.network(album.artworkUrl!, width: 112, height: 112, fit: BoxFit.cover)
-                        : Container(width: 112, height: 112, color: MatrixTheme.surface, child: const Icon(Icons.album, size: 48)),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(album.type.toUpperCase(), style: const TextStyle(color: MatrixTheme.accentAmber, fontSize: 11, fontWeight: FontWeight.w700)),
-                        Text(album.title, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
-                        const SizedBox(height: 4),
-                        Text(album.creditsLine, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
-                        Text('${album.year} • ${album.tracks.length} songs, ${album.formattedTotalDuration}', style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 11)),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(backgroundColor: MatrixTheme.accentAmber, foregroundColor: Colors.black),
-                    onPressed: () {
-                      _qm.startAlbum(album, startIndex: 0);
-                      _playCurrentFromQm();
-                      _openNowPlaying();
-                    },
-                    icon: const Icon(Icons.play_arrow_rounded),
-                    label: const Text('Play Album'),
-                  ),
-                  const SizedBox(width: 10),
-                  OutlinedButton.icon(
-                    onPressed: () {
-                      _qm.startAlbum(album, startIndex: 0, shuffle: true);
-                      _playCurrentFromQm();
-                      _openNowPlaying();
-                    },
-                    icon: const Icon(Icons.shuffle_rounded),
-                    label: const Text('Shuffle'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              ...album.tracks.asMap().entries.map((entry) {
-                final idx = entry.key;
-                final t = entry.value;
-                final liked = _likedIds.contains(t.id);
-                return ListTile(
-                  leading: Text('${idx + 1}', style: const TextStyle(color: MatrixTheme.textMuted)),
-                  title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('${t.artist} • ${t.playCount} plays', style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (liked) const Icon(Icons.check_circle, color: Colors.greenAccent, size: 18),
-                      const SizedBox(width: 8),
-                      Text(t.formattedDuration, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
-                    ],
-                  ),
-                  onTap: () {
-                    _qm.startAlbum(album, startIndex: idx);
-                    _playCurrentFromQm();
-                  },
-                );
-              }),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildHome() {
-    final filters = ['All', 'Telugu', 'Melody', 'Mass', 'Mixes'];
+    final accent = MatrixTheme.accentOf(_settings);
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 160),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 175),
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text('MATRIX', style: TextStyle(letterSpacing: 3, fontWeight: FontWeight.w800, color: MatrixTheme.accentAmber, fontSize: 14)),
-            IconButton(
-              onPressed: _pickLocalAudioFiles,
-              icon: const Icon(Icons.folder_open_rounded),
-              tooltip: 'Import Local MP3/M4A',
+            Text('MATRIX', style: TextStyle(letterSpacing: 3, fontWeight: FontWeight.w900, color: accent, fontSize: 14)),
+            Row(
+              children: [
+                IconButton(
+                  tooltip: 'Edit Taste & Languages',
+                  onPressed: _openTasteEditor,
+                  icon: const Icon(Icons.tune_rounded),
+                ),
+                IconButton(
+                  tooltip: 'Rescan Local Audio',
+                  onPressed: () => _scanLocalAudioSilent(notifyUser: true),
+                  icon: const Icon(Icons.folder_open_rounded),
+                ),
+              ],
             ),
           ],
         ),
+        const Text('Your Feed', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
         const SizedBox(height: 6),
-        const Text('Good evening', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 14),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: filters.map((f) {
-              final active = _activeFilter == f;
-              return Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: ChoiceChip(
-                  label: Text(f),
-                  selected: active,
-                  selectedColor: MatrixTheme.accentAmber,
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            ..._settings.selectedLanguages.map((l) => Chip(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: accent.withOpacity(0.18),
+                  side: BorderSide(color: accent.withOpacity(0.5)),
+                  label: Text(l, style: TextStyle(color: accent, fontSize: 11, fontWeight: FontWeight.w700)),
+                )),
+            ..._settings.selectedArtists.take(4).map((a) => Chip(
+                  visualDensity: VisualDensity.compact,
                   backgroundColor: MatrixTheme.glassFill,
-                  labelStyle: TextStyle(color: active ? Colors.black : Colors.white, fontWeight: FontWeight.w600),
-                  onSelected: (_) => setState(() => _activeFilter = f),
-                ),
-              );
-            }).toList(),
-          ),
+                  label: Text(a, style: const TextStyle(fontSize: 11)),
+                )),
+          ],
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
         if (_loadingCatalog)
-          const Center(child: Padding(padding: EdgeInsets.all(32), child: CircularProgressIndicator()))
+          Column(
+            children: const [
+              WarmShimmerBox(width: double.infinity, height: 155, radius: 22),
+              SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(child: WarmShimmerBox(width: double.infinity, height: 170, radius: 18)),
+                  SizedBox(width: 12),
+                  Expanded(child: WarmShimmerBox(width: double.infinity, height: 170, radius: 18)),
+                ],
+              ),
+            ],
+          )
         else ...[
           if (_albums.isNotEmpty)
-            GestureDetector(
+            PressScaleCard(
               onTap: () => _openAlbumDetail(_albums.first),
               child: Container(
-                height: 170,
-                padding: const EdgeInsets.all(18),
+                height: 162,
+                padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(24),
+                  borderRadius: BorderRadius.circular(_settings.cardRadius.clamp(12, 28)),
                   gradient: const LinearGradient(colors: [Color(0xFF422C21), Color(0xFF1F1A18)]),
-                  border: Border.all(color: MatrixTheme.glassBorder),
+                  border: _settings.glossyCardBorders ? Border.all(color: MatrixTheme.glassBorder) : null,
                 ),
                 child: Row(
                   children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(16),
-                      child: _albums.first.artworkUrl != null
-                          ? Image.network(_albums.first.artworkUrl!, width: 120, height: 120, fit: BoxFit.cover)
-                          : Container(width: 120, height: 120, color: Colors.black26, child: const Icon(Icons.music_note, size: 44)),
+                    Hero(
+                      tag: 'alb_${_albums.first.id}',
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(16),
+                        child: _albums.first.artworkUrl != null
+                            ? Image.network(_albums.first.artworkUrl!, width: 120, height: 120, fit: BoxFit.cover)
+                            : Container(width: 120, height: 120, color: Colors.black26, child: const Icon(Icons.music_note, size: 44)),
+                      ),
                     ),
                     const SizedBox(width: 16),
                     Expanded(
@@ -976,11 +1431,11 @@ class _HomeShellState extends State<HomeShell> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          const Text('FEATURED MIX', style: TextStyle(color: MatrixTheme.accentAmber, fontSize: 11, fontWeight: FontWeight.w700)),
+                          Text('NEWEST PICK • ${_albums.first.year}', style: TextStyle(color: accent, fontSize: 11, fontWeight: FontWeight.w800)),
                           const SizedBox(height: 6),
-                          Text(_albums.first.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                          Text(_albums.first.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
                           const SizedBox(height: 4),
-                          Text('${_albums.first.tracks.length} tracks • Native screen-off', style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
+                          Text('${_albums.first.tracks.length} tracks • ${_albums.first.language}', style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
                         ],
                       ),
                     ),
@@ -989,36 +1444,39 @@ class _HomeShellState extends State<HomeShell> {
               ),
             ),
           const SizedBox(height: 20),
-          const Text('Recommended Albums & Mixes', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+          Text(
+            _settings.homeSortOrder == 'newest' ? 'Latest Releases (Newest → Oldest)' : 'Recommended For You',
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+          ),
           const SizedBox(height: 12),
           GridView.builder(
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
-            itemCount: _albums.length.clamp(0, 6),
+            itemCount: _albums.length.clamp(0, 8),
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 2,
               mainAxisSpacing: 14,
               crossAxisSpacing: 14,
-              childAspectRatio: 0.88,
+              childAspectRatio: 0.86,
             ),
             itemBuilder: (_, i) {
               final alb = _albums[i];
-              return GestureDetector(
+              return PressScaleCard(
                 onTap: () => _openAlbumDetail(alb),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(
                       child: ClipRRect(
-                        borderRadius: BorderRadius.circular(18),
+                        borderRadius: BorderRadius.circular(_settings.cardRadius.clamp(10, 24)),
                         child: alb.artworkUrl != null
                             ? Image.network(alb.artworkUrl!, width: double.infinity, fit: BoxFit.cover)
                             : Container(color: MatrixTheme.surface, child: const Center(child: Icon(Icons.album, size: 42))),
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 7),
                     Text(alb.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
-                    Text(alb.creditsLine, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 11)),
+                    Text('${alb.year} • ${alb.language}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 11)),
                   ],
                 ),
               );
@@ -1030,16 +1488,22 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Widget _buildSearch() {
+    final accent = MatrixTheme.accentOf(_settings);
+    final showAlbums = _searchFilter == 'all' || _searchFilter == 'albums';
+    final showSongs = _searchFilter == 'all' || _searchFilter == 'songs';
+
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 160),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 175),
       children: [
         const Text('Search', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
         TextField(
           controller: _searchCtrl,
           onSubmitted: _runSearch,
           decoration: InputDecoration(
-            hintText: _searchSource == 'jiosaavn' ? 'Search Telugu, Hindi, English songs...' : 'Search Audius indie tracks...',
+            hintText: _searchSource == 'jiosaavn'
+                ? 'Movie name for album, or song name...'
+                : 'Search Audius indie tracks...',
             prefixIcon: const Icon(Icons.search_rounded),
             suffixIcon: IconButton(
               onPressed: () => _runSearch(_searchCtrl.text),
@@ -1051,308 +1515,192 @@ class _HomeShellState extends State<HomeShell> {
           ),
         ),
         const SizedBox(height: 10),
-        Row(
-          children: [
-            ChoiceChip(
-              label: const Text('JioSaavn'),
-              selected: _searchSource == 'jiosaavn',
-              selectedColor: MatrixTheme.accentAmber,
-              labelStyle: TextStyle(color: _searchSource == 'jiosaavn' ? Colors.black : Colors.white),
-              onSelected: (_) {
-                setState(() => _searchSource = 'jiosaavn');
-                if (_searchCtrl.text.trim().isNotEmpty) _runSearch(_searchCtrl.text);
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (final f in ['all', 'albums', 'songs'])
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(f == 'all' ? 'All' : (f == 'albums' ? 'Albums' : 'Songs')),
+                    selected: _searchFilter == f,
+                    selectedColor: accent,
+                    labelStyle: TextStyle(color: _searchFilter == f ? Colors.black : Colors.white),
+                    onSelected: (_) => setState(() => _searchFilter = f),
+                  ),
+                ),
+              const SizedBox(width: 6),
+              ChoiceChip(
+                label: Text(_searchSource == 'jiosaavn' ? 'JioSaavn' : 'Audius'),
+                selected: true,
+                selectedColor: MatrixTheme.glassFill,
+                onSelected: (_) {
+                  setState(() => _searchSource = _searchSource == 'jiosaavn' ? 'audius' : 'jiosaavn');
+                  if (_searchCtrl.text.trim().isNotEmpty) _runSearch(_searchCtrl.text);
+                },
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (_searching) const Center(child: Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator())),
+        if (showAlbums && _searchAlbums.isNotEmpty) ...[
+          const Text('Albums / Movies', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 185,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: _searchAlbums.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 12),
+              itemBuilder: (_, i) {
+                final alb = _searchAlbums[i];
+                return PressScaleCard(
+                  onTap: () => _openAlbumDetail(alb),
+                  child: SizedBox(
+                    width: 132,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(16),
+                          child: alb.artworkUrl != null
+                              ? Image.network(alb.artworkUrl!, width: 132, height: 132, fit: BoxFit.cover)
+                              : Container(width: 132, height: 132, color: MatrixTheme.surface, child: const Icon(Icons.album, size: 40)),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(alb.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                        Text('${alb.year} • ${alb.language}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 11)),
+                      ],
+                    ),
+                  ),
+                );
               },
             ),
-            const SizedBox(width: 8),
-            ChoiceChip(
-              label: const Text('Audius Backup'),
-              selected: _searchSource == 'audius',
-              selectedColor: MatrixTheme.accentAmber,
-              labelStyle: TextStyle(color: _searchSource == 'audius' ? Colors.black : Colors.white),
-              onSelected: (_) {
-                setState(() => _searchSource = 'audius');
-                if (_searchCtrl.text.trim().isNotEmpty) _runSearch(_searchCtrl.text);
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        OutlinedButton.icon(
-          onPressed: _pickLocalAudioFiles,
-          icon: const Icon(Icons.audio_file_rounded),
-          label: const Text('Add Local MP3 / M4A / FLAC from Phone'),
-        ),
-        const SizedBox(height: 16),
-        if (_searching) const Center(child: CircularProgressIndicator()),
-        ..._searchResults.map((t) => ListTile(
+          ),
+          const SizedBox(height: 16),
+        ],
+        if (showSongs && _searchSongs.isNotEmpty) ...[
+          const Text('Songs', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 6),
+          ..._searchSongs.map((t) {
+            final isCur = _qm.currentTrack?.id == t.id;
+            return ListTile(
+              dense: _settings.listDensity == 'compact',
               leading: ClipRRect(
                 borderRadius: BorderRadius.circular(10),
                 child: t.artworkUrl != null
                     ? Image.network(t.artworkUrl!, width: 48, height: 48, fit: BoxFit.cover)
                     : Container(width: 48, height: 48, color: MatrixTheme.surface, child: const Icon(Icons.music_note)),
               ),
-              title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: Text('${t.artist} • ${t.formattedDuration}', style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
+              title: Text(
+                t.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: isCur ? accent : MatrixTheme.textPrimary, fontWeight: isCur ? FontWeight.w800 : FontWeight.w600),
+              ),
+              subtitle: Text('${t.artist} • ${t.album} • ${t.formattedDuration}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
               onTap: () {
-                // Rule 3: Jump to new song Z while preserving [A, B, C, D] in queue!
                 _qm.jumpToSongPreservingQueue(t);
                 _playCurrentFromQm();
               },
-            )),
+              onLongPress: _settings.longPressQueueNext
+                  ? () {
+                      _qm.upcoming.insert(0, t);
+                      _toast('Queued next: ${t.title}');
+                    }
+                  : null,
+            );
+          }),
+        ],
       ],
     );
   }
 
   Widget _buildLibrary() {
+    final accent = MatrixTheme.accentOf(_settings);
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 160),
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 175),
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             const Text('Library', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(backgroundColor: MatrixTheme.accentAmber, foregroundColor: Colors.black),
-              onPressed: _openPlaylistImportDialog,
-              icon: const Icon(Icons.file_download_outlined, size: 18),
-              label: const Text('Import'),
+            Row(
+              children: [
+                IconButton(
+                  tooltip: 'New Playlist',
+                  onPressed: _createPlaylistDialog,
+                  icon: const Icon(Icons.add_rounded),
+                ),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: Colors.black),
+                  onPressed: _openPlaylistImportDialog,
+                  icon: const Icon(Icons.file_download_outlined, size: 18),
+                  label: const Text('Import'),
+                ),
+              ],
             ),
           ],
         ),
-        const SizedBox(height: 14),
+        if (_settings.isGuest || _userId == null)
+          Container(
+            margin: const EdgeInsets.symmetric(vertical: 8),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: MatrixTheme.glassFill,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: accent.withOpacity(0.45)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.lock_outline_rounded, color: accent, size: 20),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text('Guest Mode: sign in to create or import playlists.', style: TextStyle(fontSize: 12)),
+                ),
+                TextButton(onPressed: _openLoginDialog, child: const Text('Sign In')),
+              ],
+            ),
+          ),
+        const SizedBox(height: 8),
         ..._playlists.map((pl) => Card(
               color: MatrixTheme.glassFill,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(_settings.cardRadius.clamp(12, 24)),
+                side: _settings.glossyCardBorders ? const BorderSide(color: MatrixTheme.glassBorder) : BorderSide.none,
+              ),
               child: ListTile(
-                leading: const Icon(Icons.queue_music_rounded, color: MatrixTheme.accentAmber),
-                title: Text(pl.name, style: const TextStyle(fontWeight: FontWeight.w700)),
-                subtitle: Text('${pl.tracks.length} songs • Strictly locked until complete', style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12)),
-                trailing: PopupMenuButton<String>(
-                  onSelected: (v) {
-                    if (v == 'play') {
-                      _qm.startPlaylist(pl, shuffle: _settings.shuffleEnabled);
-                      _playCurrentFromQm();
-                    } else if (v == 'csv' || v == 'txt' || v == 'json') {
-                      _exportPlaylist(pl, v);
-                    }
-                  },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'play', child: Text('Play Playlist (Locked)')),
-                    PopupMenuItem(value: 'csv', child: Text('Export CSV')),
-                    PopupMenuItem(value: 'txt', child: Text('Export TXT')),
-                    PopupMenuItem(value: 'json', child: Text('Export JSON')),
-                  ],
+                leading: Icon(
+                  pl.isSystemLocal ? Icons.folder_rounded : Icons.queue_music_rounded,
+                  color: accent,
                 ),
-                onTap: () {
-                  if (pl.tracks.isEmpty) {
-                    _toast('Add local songs or import CSV/TXT first');
-                    return;
-                  }
-                  _qm.startPlaylist(pl, shuffle: _settings.shuffleEnabled);
-                  _playCurrentFromQm();
-                },
+                title: Text(pl.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: Text(
+                  '${pl.tracks.length} songs • ${pl.playableCount} playable • Tap to view all',
+                  style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 12),
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _openPlaylistDetail(pl),
               ),
             )),
       ],
     );
   }
 
-  Future<void> _openLoginDialog() async {
-    final emailCtrl = TextEditingController(text: _userEmail ?? '');
-    final passCtrl = TextEditingController();
-    await showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1D1917),
-        title: const Text('Cloud Account Sync'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('Use your email + a separate Matrix password (saved hashed in MongoDB Atlas).', style: TextStyle(fontSize: 12, color: MatrixTheme.textMuted)),
-            const SizedBox(height: 12),
-            TextField(controller: emailCtrl, decoration: const InputDecoration(labelText: 'Email')),
-            TextField(controller: passCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Separate Matrix Password')),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: MatrixTheme.accentAmber, foregroundColor: Colors.black),
-            onPressed: () async {
-              try {
-                final uid = await SyncAndIoService.loginWithBackend(
-                  backendUrl: _settings.backendUrl,
-                  email: emailCtrl.text,
-                  password: passCtrl.text,
-                );
-                setState(() {
-                  _userEmail = emailCtrl.text.trim();
-                  _userId = uid;
-                });
-                await _persist();
-                if (ctx.mounted) Navigator.pop(ctx);
-                _toast('Synced permanently to $_userEmail');
-              } catch (e) {
-                _toast('Sign-in error: $e');
-              }
-            },
-            child: const Text('Sign In'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSettings() {
-    final q = _settingsQuery.toLowerCase();
-    bool match(String label) => q.isEmpty || label.toLowerCase().contains(q);
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 160),
-      children: [
-        const Text('Settings', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _settingsSearchCtrl,
-          onChanged: (v) => setState(() => _settingsQuery = v),
-          decoration: InputDecoration(
-            hintText: 'Search every setting...',
-            prefixIcon: const Icon(Icons.search),
-            filled: true,
-            fillColor: MatrixTheme.glassFill,
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: BorderSide.none),
-          ),
-        ),
-        const SizedBox(height: 16),
-        if (match('account login email cloud mongodb sync'))
-          ListTile(
-            leading: const Icon(Icons.cloud_done_rounded, color: MatrixTheme.accentAmber),
-            title: Text(_userEmail != null ? 'Signed in: $_userEmail' : 'Sign in for MongoDB Cloud Sync'),
-            subtitle: const Text('Saves playlists, songs, and all settings under your email'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: _openLoginDialog,
-          ),
-        if (match('strict playlist queue lock'))
-          SwitchListTile(
-            title: const Text('Strict Playlist Queue Lock'),
-            subtitle: const Text('Finish all 200-300+ songs before autoplay'),
-            value: _settings.strictPlaylistLock,
-            onChanged: (v) { setState(() => _settings.strictPlaylistLock = v); _persist(); },
-          ),
-        if (match('auto next album'))
-          SwitchListTile(
-            title: const Text('Auto Next Album'),
-            subtitle: const Text('Continue to the next album after the last track'),
-            value: _settings.autoNextAlbum,
-            onChanged: (v) { setState(() => _settings.autoNextAlbum = v); _persist(); },
-          ),
-        if (match('autoplay after playlist'))
-          SwitchListTile(
-            title: const Text('Autoplay After Playlist Finishes'),
-            value: _settings.autoplayAfterPlaylist,
-            onChanged: (v) { setState(() => _settings.autoplayAfterPlaylist = v); _persist(); },
-          ),
-        if (match('theme gradient liquid glass obsidian'))
-          ListTile(
-            title: const Text('Theme Style'),
-            subtitle: Text(_settings.themeMode),
-            trailing: DropdownButton<String>(
-              value: _settings.themeMode,
-              items: const [
-                DropdownMenuItem(value: 'liquid_glass', child: Text('Liquid Glass')),
-                DropdownMenuItem(value: 'obsidian', child: Text('Pure Obsidian')),
-                DropdownMenuItem(value: 'custom_gradient', child: Text('3-Stop Gradient')),
-              ],
-              onChanged: (v) {
-                if (v != null) { setState(() => _settings.themeMode = v); _persist(); }
-              },
-            ),
-          ),
-        if (match('equalizer eq genre preset'))
-          ListTile(
-            title: const Text('Music Genre EQ Preset'),
-            subtitle: Text(_settings.eqPreset),
-            trailing: const Icon(Icons.equalizer_rounded),
-            onTap: _showEqSheet,
-          ),
-        if (match('haptics vibration'))
-          ListTile(
-            title: const Text('Haptics Level (Account-Synced)'),
-            trailing: DropdownButton<String>(
-              value: _settings.hapticLevel,
-              items: const [
-                DropdownMenuItem(value: 'off', child: Text('Off')),
-                DropdownMenuItem(value: 'light', child: Text('Light')),
-                DropdownMenuItem(value: 'medium', child: Text('Medium')),
-                DropdownMenuItem(value: 'heavy', child: Text('Heavy')),
-              ],
-              onChanged: (v) {
-                if (v != null) { setState(() => _settings.hapticLevel = v); _persist(); }
-              },
-            ),
-          ),
-        if (match('language telugu hindi tamil'))
-          ListTile(
-            title: const Text('Discovery Language'),
-            trailing: DropdownButton<String>(
-              value: _settings.language,
-              items: MatrixTheme.languages.map((l) => DropdownMenuItem(value: l, child: Text(l))).toList(),
-              onChanged: (v) {
-                if (v != null) { setState(() => _settings.language = v); _persist(); _loadTrendingCatalog(); }
-              },
-            ),
-          ),
-        if (match('lyrics'))
-          SwitchListTile(
-            title: const Text('Show Synced Lyrics in Player'),
-            value: _settings.showLyricsOnPlayer,
-            onChanged: (v) { setState(() => _settings.showLyricsOnPlayer = v); _persist(); },
-          ),
-        if (match('mobile lite mode'))
-          SwitchListTile(
-            title: const Text('Mobile Lite Mode'),
-            value: _settings.mobileLiteMode,
-            onChanged: (v) { setState(() => _settings.mobileLiteMode = v); _persist(); },
-          ),
-        if (match('incognito private history'))
-          SwitchListTile(
-            title: const Text('Incognito Listening Mode'),
-            value: _settings.incognitoMode,
-            onChanged: (v) { setState(() => _settings.incognitoMode = v); _persist(); },
-          ),
-        if (match('error log diagnostics debug'))
-          ListTile(
-            leading: const Icon(Icons.bug_report_outlined),
-            title: const Text('Playback Error Log Viewer'),
-            subtitle: Text('${_logs.length} recorded events'),
-            onTap: () {
-              showModalBottomSheet(
-                context: context,
-                backgroundColor: const Color(0xFF1A1715),
-                builder: (_) => ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: _logs.isEmpty
-                      ? [const Text('No errors logged yet.')]
-                      : _logs.map((l) => Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Text(l, style: const TextStyle(fontSize: 12, fontFamily: 'monospace')))).toList(),
-                ),
-              );
-            },
-          ),
-      ],
-    );
-  }
-
   Widget _glassPill({required Widget child}) {
+    final blur = _settings.mobileLiteMode ? 0.0 : _settings.blurIntensity;
     return ClipRRect(
       borderRadius: BorderRadius.circular(28),
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: _settings.mobileLiteMode ? 0 : 18, sigmaY: _settings.mobileLiteMode ? 0 : 18),
+        filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           decoration: BoxDecoration(
             color: MatrixTheme.glassFill,
             borderRadius: BorderRadius.circular(28),
-            border: Border.all(color: MatrixTheme.glassBorder),
+            border: _settings.glossyCardBorders ? Border.all(color: MatrixTheme.glassBorder) : null,
           ),
           child: child,
         ),
@@ -1384,83 +1732,6 @@ class _HomeShellState extends State<HomeShell> {
     return '$m:${s.toString().padLeft(2, '0')}';
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final screens = [_buildHome(), _buildSearch(), _buildLibrary(), _buildSettings()];
-    final cur = _qm.currentTrack;
-
-    return Container(
-      decoration: BoxDecoration(gradient: MatrixTheme.backgroundGradient(_settings)),
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        body: SafeArea(
-          child: Stack(
-            children: [
-              IndexedStack(index: _tabIndex, children: screens),
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: 12,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (cur != null) ...[
-                      GestureDetector(
-                        onTap: _openNowPlaying,
-                        child: _glassPill(
-                          child: Row(
-                            children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(12),
-                                child: cur.artworkUrl != null
-                                    ? Image.network(cur.artworkUrl!, width: 42, height: 42, fit: BoxFit.cover)
-                                    : Container(width: 42, height: 42, color: MatrixTheme.surface, child: const Icon(Icons.music_note)),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(cur.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
-                                    Text(cur.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 11)),
-                                  ],
-                                ),
-                              ),
-                              IconButton(
-                                onPressed: () => _playing ? widget.audioHandler.pause() : widget.audioHandler.play(),
-                                icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 28),
-                              ),
-                              IconButton(
-                                onPressed: _handleTrackCompleted,
-                                icon: const Icon(Icons.skip_next_rounded, size: 26),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                    ],
-                    _glassPill(
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceAround,
-                        children: [
-                          _navItem(0, Icons.home_rounded, 'Home'),
-                          _navItem(1, Icons.search_rounded, 'Search'),
-                          _navItem(2, Icons.library_music_rounded, 'Library'),
-                          _navItem(3, Icons.settings_rounded, 'Settings'),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _navItem(int index, IconData icon, String label) {
     final active = _tabIndex == index;
     return InkWell(
@@ -1469,13 +1740,273 @@ class _HomeShellState extends State<HomeShell> {
         setState(() => _tabIndex = index);
       },
       borderRadius: BorderRadius.circular(20),
-      child: Container(
+      child: AnimatedContainer(
+        duration: _settings.animDuration,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
         decoration: BoxDecoration(
           color: active ? Colors.white : Colors.transparent,
           borderRadius: BorderRadius.circular(20),
         ),
-        child: Icon(icon, color: active ? Colors.black : Colors.white70, size: 22),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: active ? Colors.black : Colors.white70, size: 21),
+            if (_settings.floatingNavLabels && active) ...[
+              const SizedBox(width: 6),
+              Text(label, style: const TextStyle(color: Colors.black, fontWeight: FontWeight.w700, fontSize: 12)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_booting) {
+      return const Scaffold(
+        backgroundColor: MatrixTheme.bgDark,
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    if (!_settings.authGateCompleted) {
+      return AuthGateScreen(
+        settings: _settings,
+        onComplete: ({required bool isGuest, String? email, String? userId}) async {
+          setState(() {
+            _settings.authGateCompleted = true;
+            _settings.isGuest = isGuest;
+            if (!isGuest) {
+              _userEmail = email;
+              _userId = userId;
+            }
+          });
+          await _persist();
+        },
+      );
+    }
+
+    if (!_settings.tasteCompleted) {
+      return TasteOnboardingScreen(
+        settings: _settings,
+        onSaved: (langs, artists) async {
+          setState(() {
+            _settings.selectedLanguages = langs;
+            _settings.language = langs.first;
+            _settings.selectedArtists = artists;
+            _settings.tasteCompleted = true;
+          });
+          await _persist();
+          unawaited(_loadPersonalizedHome());
+          if (_settings.autoScanLocalOnLaunch) {
+            unawaited(_scanLocalAudioSilent());
+          }
+        },
+      );
+    }
+
+    final accent = MatrixTheme.accentOf(_settings);
+    final screens = [
+      _buildHome(),
+      _buildSearch(),
+      _buildLibrary(),
+      MatrixSettingsView(
+        settings: _settings,
+        userEmail: _userEmail,
+        logCount: _logs.length,
+        logs: _logs,
+        history: _history,
+        onChanged: () {
+          setState(() {});
+          _persist();
+          widget.audioHandler.player.setSpeed(_settings.playbackSpeed);
+          widget.audioHandler.player.setVolume(_settings.volumeNorm);
+          widget.audioHandler.setLoudnessBoostDb(_settings.loudnessBoostDb);
+          widget.audioHandler.applyEqPreset(
+            _settings.eqPreset,
+            customPresets: _settings.customEqPresets,
+            bassBoost: _settings.bassBoost,
+          );
+        },
+        onOpenTaste: _openTasteEditor,
+        onOpenLogin: _openLoginDialog,
+        onLogout: () async {
+          await SyncAndIoService.saveAuth(null, null);
+          setState(() {
+            _userEmail = null;
+            _userId = null;
+            _settings.isGuest = true;
+          });
+          await _persist();
+          _toast('Switched to Guest Mode');
+        },
+        onOpenEq: _showEqSheet,
+        onRescanLocal: () => _scanLocalAudioSilent(notifyUser: true),
+        onRefreshHome: _loadPersonalizedHome,
+        onBackupAll: _backupAll,
+        onRestoreAll: _restoreAll,
+        onClearLogs: () async {
+          await SyncAndIoService.clearLogs();
+          setState(() => _logs = []);
+          _toast('Error logs cleared');
+        },
+        onClearHistory: () async {
+          setState(() => _history = []);
+          await SyncAndIoService.saveHistory([]);
+          _toast('Listening history cleared');
+        },
+        onResetSettings: () async {
+          setState(() {
+            _settings = MatrixSettings(
+              authGateCompleted: true,
+              isGuest: _settings.isGuest,
+              tasteCompleted: true,
+              selectedLanguages: _settings.selectedLanguages,
+              selectedArtists: _settings.selectedArtists,
+            );
+          });
+          await _persist();
+          _toast('Settings reset (playlists kept safe)');
+        },
+        onPlayTrack: (t) {
+          _qm.jumpToSongPreservingQueue(t);
+          _playCurrentFromQm();
+        },
+      ),
+    ];
+
+    final cur = _qm.currentTrack;
+    final durSec = _duration.inSeconds > 0 ? _duration.inSeconds : 1;
+    final progress = (_position.inSeconds / durSec).clamp(0.0, 1.0);
+
+    return MediaQuery(
+      data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(_settings.fontScale)),
+      child: Container(
+        decoration: BoxDecoration(gradient: MatrixTheme.backgroundGradient(_settings)),
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: SafeArea(
+            child: Stack(
+              children: [
+                IndexedStack(index: _tabIndex, children: screens),
+                if (_bgStatus.isNotEmpty)
+                  Positioned(
+                    top: 8,
+                    left: 20,
+                    right: 20,
+                    child: Center(
+                      child: _glassPill(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(_bgStatus, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 12,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (cur != null) ...[
+                        GestureDetector(
+                          onTap: _openNowPlaying,
+                          onHorizontalDragEnd: _settings.miniPlayerSwipe
+                              ? (d) {
+                                  final v = d.primaryVelocity ?? 0;
+                                  if (v < -250) {
+                                    _handleTrackCompleted();
+                                  } else if (v > 250) {
+                                    _qm.previous();
+                                    _playCurrentFromQm();
+                                  }
+                                }
+                              : null,
+                          child: _glassPill(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  children: [
+                                    Hero(
+                                      tag: 'now_art_${cur.id}',
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(12),
+                                        child: cur.artworkUrl != null
+                                            ? Image.network(cur.artworkUrl!, width: 42, height: 42, fit: BoxFit.cover)
+                                            : Container(width: 42, height: 42, color: MatrixTheme.surface, child: const Icon(Icons.music_note)),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(cur.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                                          Text(cur.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: MatrixTheme.textMuted, fontSize: 11)),
+                                        ],
+                                      ),
+                                    ),
+                                    IconButton(
+                                      visualDensity: _settings.miniPlayerStyle == 'compact' ? VisualDensity.compact : VisualDensity.standard,
+                                      onPressed: () => _playing ? widget.audioHandler.pause() : widget.audioHandler.play(),
+                                      icon: Icon(_playing ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 28),
+                                    ),
+                                    IconButton(
+                                      visualDensity: _settings.miniPlayerStyle == 'compact' ? VisualDensity.compact : VisualDensity.standard,
+                                      onPressed: _handleTrackCompleted,
+                                      icon: const Icon(Icons.skip_next_rounded, size: 26),
+                                    ),
+                                  ],
+                                ),
+                                if (_settings.showMiniProgressBar)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 6),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: LinearProgressIndicator(
+                                        value: progress,
+                                        minHeight: 2.2,
+                                        backgroundColor: Colors.white12,
+                                        valueColor: AlwaysStoppedAnimation(accent),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
+                      _glassPill(
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceAround,
+                          children: [
+                            _navItem(0, Icons.home_rounded, 'Home'),
+                            _navItem(1, Icons.search_rounded, 'Search'),
+                            _navItem(2, Icons.library_music_rounded, 'Library'),
+                            _navItem(3, Icons.settings_rounded, 'Settings'),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

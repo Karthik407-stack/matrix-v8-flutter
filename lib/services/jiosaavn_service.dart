@@ -2,8 +2,7 @@ import 'package:jiosaavn/src/jiosaavn.dart';
 import '../models/models.dart';
 
 /// Primary online music catalog powered by JioSaavn (free, ad-free direct streams,
-/// full Telugu / Hindi / Tamil / Malayalam / Kannada / English movie soundtracks).
-/// Runs directly on-device — no Render proxy server or bot-checks.
+/// full albums, movie soundtracks, multi-language Telugu/Tamil/Hindi/Malayalam/Kannada/English).
 class JioSaavnService {
   static final JioSaavnClient _client = JioSaavnClient();
 
@@ -15,6 +14,17 @@ class JioSaavnService {
         .replaceAll('&lt;', '<')
         .replaceAll('&gt;', '>')
         .trim();
+  }
+
+  static List<String> _qualityOrder(String preferred) {
+    switch (preferred) {
+      case '96kbps':
+        return const ['96kbps', '160kbps', '320kbps', '48kbps'];
+      case '160kbps':
+        return const ['160kbps', '320kbps', '96kbps', '48kbps'];
+      default:
+        return const ['320kbps', '160kbps', '96kbps', '48kbps'];
+    }
   }
 
   static String? _pickBestLink(dynamic items, {List<String> preferred = const []}) {
@@ -38,7 +48,16 @@ class JioSaavnService {
     return null;
   }
 
-  static Track? _mapSong(dynamic raw, {String fallbackLanguage = 'Telugu'}) {
+  static String _cap(String s) {
+    if (s.isEmpty) return s;
+    return s[0].toUpperCase() + s.substring(1).toLowerCase();
+  }
+
+  static Track? _mapSong(
+    dynamic raw, {
+    String fallbackLanguage = 'Telugu',
+    String preferredQuality = '320kbps',
+  }) {
     try {
       final id = (raw.id ?? '').toString();
       if (id.isEmpty) return null;
@@ -53,7 +72,7 @@ class JioSaavnService {
 
       final streamUrl = _pickBestLink(
         raw.downloadUrl,
-        preferred: const ['320kbps', '160kbps', '96kbps', '48kbps'],
+        preferred: _qualityOrder(preferredQuality),
       );
       if (streamUrl == null) return null;
 
@@ -80,7 +99,7 @@ class JioSaavnService {
       String lang = fallbackLanguage;
       try {
         final l = raw.language?.toString() ?? '';
-        if (l.isNotEmpty) lang = l[0].toUpperCase() + l.substring(1);
+        if (l.isNotEmpty) lang = _cap(l);
       } catch (_) {}
 
       return Track(
@@ -101,27 +120,210 @@ class JioSaavnService {
     }
   }
 
-  static Future<List<Track>> searchTracks(String query, {String language = 'Telugu'}) async {
+  static Future<List<Track>> searchTracks(
+    String query, {
+    String language = 'Telugu',
+    String preferredQuality = '320kbps',
+  }) async {
     if (query.trim().isEmpty) return [];
     final res = await _client.search.songs(query.trim());
     final tracks = <Track>[];
     for (final raw in res.results) {
-      final t = _mapSong(raw, fallbackLanguage: language);
+      final t = _mapSong(
+        raw,
+        fallbackLanguage: language,
+        preferredQuality: preferredQuality,
+      );
       if (t != null) tracks.add(t);
     }
     return tracks;
   }
 
-  static Future<List<Track>> getTrendingByLanguage(String language) async {
-    final seedQuery = switch (language.toLowerCase()) {
-      'hindi' => 'latest hindi hits 2026',
-      'tamil' => 'latest tamil hits 2026',
-      'malayalam' => 'latest malayalam hits 2026',
-      'kannada' => 'latest kannada hits 2026',
-      'english' => 'top english hits 2026',
-      'all' => 'trending indian hits 2026',
-      _ => 'latest telugu hits 2026',
-    };
-    return searchTracks(seedQuery, language: language);
+  /// Searches real movie/music albums (so searching a movie name returns the full album).
+  static Future<List<AlbumItem>> searchAlbums(
+    String query, {
+    String fallbackLanguage = 'Telugu',
+  }) async {
+    if (query.trim().isEmpty) return [];
+    final res = await _client.search.albums(query.trim());
+    final albums = <AlbumItem>[];
+    for (final raw in res.results) {
+      try {
+        final d = raw as dynamic;
+        final id = (d.id ?? '').toString();
+        if (id.isEmpty) continue;
+        final title = _unescape((d.name ?? 'Album').toString());
+        final art = _pickBestLink(d.image, preferred: const ['500x500', '150x150', '50x50']);
+        int year = 2026;
+        try {
+          year = int.tryParse('${d.year ?? 2026}') ?? 2026;
+        } catch (_) {}
+        String lang = fallbackLanguage;
+        try {
+          final l = d.language?.toString() ?? '';
+          if (l.isNotEmpty) lang = _cap(l);
+        } catch (_) {}
+        String artistLine = '';
+        try {
+          if (d.primaryArtists is List) {
+            artistLine = (d.primaryArtists as List)
+                .map((e) => (e is Map ? e['name'] : (e as dynamic).name)?.toString() ?? '')
+                .where((s) => s.isNotEmpty)
+                .join(' • ');
+          } else {
+            artistLine = _unescape((d.primaryArtists ?? '').toString());
+          }
+        } catch (_) {}
+        albums.add(
+          AlbumItem(
+            id: id,
+            title: title,
+            type: 'Album',
+            language: lang,
+            year: year,
+            creditsLine: artistLine.isEmpty ? lang : artistLine,
+            artworkUrl: art,
+            tracks: const [],
+          ),
+        );
+      } catch (_) {}
+    }
+    return albums;
+  }
+
+  /// Loads every song belonging to an album by its JioSaavn album ID.
+  static Future<AlbumItem?> getAlbumDetails(
+    String albumId, {
+    AlbumItem? fallback,
+    String preferredQuality = '320kbps',
+  }) async {
+    try {
+      final raw = await _client.album.detailsById(albumId);
+      final d = raw as dynamic;
+      final songsList = (d.songs as List?) ?? [];
+      final tracks = <Track>[];
+      for (final s in songsList) {
+        final t = _mapSong(
+          s,
+          fallbackLanguage: fallback?.language ?? 'Telugu',
+          preferredQuality: preferredQuality,
+        );
+        if (t != null) tracks.add(t);
+      }
+      if (tracks.isEmpty && fallback != null) return fallback;
+      final title = _unescape((d.name ?? fallback?.title ?? 'Album').toString());
+      final art = _pickBestLink(d.image, preferred: const ['500x500', '150x150', '50x50']) ?? fallback?.artworkUrl;
+      int year = fallback?.year ?? 2026;
+      try {
+        year = int.tryParse('${d.year ?? year}') ?? year;
+      } catch (_) {}
+      String lang = fallback?.language ?? 'Telugu';
+      try {
+        final l = d.language?.toString() ?? '';
+        if (l.isNotEmpty) lang = _cap(l);
+      } catch (_) {}
+      return AlbumItem(
+        id: albumId,
+        title: title,
+        type: tracks.length <= 2 ? 'Single' : (tracks.length <= 5 ? 'EP' : 'Album'),
+        language: lang,
+        year: year,
+        creditsLine: fallback?.creditsLine ?? tracks.take(3).map((t) => t.artist).toSet().join(' • '),
+        artworkUrl: art,
+        tracks: tracks,
+      );
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  /// Fetches personalized Home tracks matching ALL selected languages × ALL selected artists/directors,
+  /// sorted newest → oldest (or oldest / popular).
+  static Future<List<Track>> getPersonalizedFeed({
+    required List<String> languages,
+    required List<String> artists,
+    String sortOrder = 'newest',
+    String preferredQuality = '320kbps',
+  }) async {
+    final safeLangs = languages.isEmpty ? ['Telugu'] : languages;
+    final allowedLower = safeLangs.map((l) => l.toLowerCase()).toSet();
+    final seenIds = <String>{};
+    final out = <Track>[];
+
+    Future<void> runQuery(String q, String fallbackLang) async {
+      try {
+        final hits = await searchTracks(
+          q,
+          language: fallbackLang,
+          preferredQuality: preferredQuality,
+        );
+        for (final t in hits) {
+          if (seenIds.contains(t.id)) continue;
+          final tLang = t.language.toLowerCase();
+          if (allowedLower.isNotEmpty &&
+              !allowedLower.contains('all') &&
+              !allowedLower.contains(tLang)) {
+            continue;
+          }
+          seenIds.add(t.id);
+          out.add(t);
+        }
+      } catch (_) {}
+    }
+
+    if (artists.isNotEmpty) {
+      // Cross-product: e.g. Tamil + Telugu with Anirudh => searches BOTH Anirudh Tamil and Anirudh Telugu!
+      final limitedArtists = artists.take(8).toList();
+      final futures = <Future<void>>[];
+      for (final artist in limitedArtists) {
+        for (final lang in safeLangs.take(4)) {
+          futures.add(runQuery('$artist $lang', lang));
+        }
+      }
+      await Future.wait(futures);
+    } else {
+      final futures = safeLangs
+          .take(5)
+          .map((lang) => runQuery('latest $lang hits 2026', lang))
+          .toList();
+      await Future.wait(futures);
+    }
+
+    if (sortOrder == 'popular') {
+      out.sort((a, b) => b.playCount.compareTo(a.playCount));
+    } else if (sortOrder == 'oldest') {
+      out.sort((a, b) => a.year.compareTo(b.year));
+    } else {
+      // Default: newest → oldest, tie-break by playCount
+      out.sort((a, b) {
+        final y = b.year.compareTo(a.year);
+        if (y != 0) return y;
+        return b.playCount.compareTo(a.playCount);
+      });
+    }
+    return out;
+  }
+
+  /// Auto-matches an imported track (e.g., from Spotify CSV/TXT/HTTP) to a playable JioSaavn stream.
+  static Future<Track?> matchImportedTrack(
+    Track seed, {
+    String preferredQuality = '160kbps',
+  }) async {
+    final q = '${seed.title} ${seed.artist}'.trim();
+    if (q.isEmpty) return null;
+    try {
+      var hits = await searchTracks(q, language: seed.language, preferredQuality: preferredQuality);
+      if (hits.isEmpty && seed.title.trim().isNotEmpty) {
+        hits = await searchTracks(seed.title, language: seed.language, preferredQuality: preferredQuality);
+      }
+      if (hits.isEmpty) return null;
+      final best = hits.first;
+      return best.copyWith(
+        id: seed.id.isNotEmpty ? seed.id : best.id,
+        album: best.album.isNotEmpty ? best.album : seed.album,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 }
