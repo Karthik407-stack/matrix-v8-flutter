@@ -1,0 +1,286 @@
+name: Build Matrix v8.5.2 MAX Flutter APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter (latest stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Clean any stray Gradle init scripts
+        run: rm -rf ~/.gradle/init.gradle ~/.gradle/init.d
+
+      - name: Generate Android project scaffolding if missing
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android --org com.matrix.music --project-name matrix_music .
+          fi
+
+      - name: Patch AndroidManifest.xml (all permissions + background audio + 7 app icon aliases)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re
+
+          mf = Path("android/app/src/main/AndroidManifest.xml")
+          txt = mf.read_text(encoding="utf-8")
+
+          perms = [
+              '    <uses-permission android:name="android.permission.INTERNET" />',
+              '    <uses-permission android:name="android.permission.WAKE_LOCK" />',
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />',
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+              '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
+              '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+              '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+              '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+              '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
+          ]
+          for line in perms:
+              perm_name = line.split('android:name="')[1].split('"')[0]
+              if perm_name not in txt:
+                  txt = txt.replace("</manifest>", f"{line}\n</manifest>", 1)
+
+          if "com.ryanheise.audioservice.AudioService" not in txt:
+              svc = '''
+        <service
+            android:name="com.ryanheise.audioservice.AudioService"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+        <receiver
+            android:name="com.ryanheise.audioservice.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+              '''
+              txt = txt.replace("</application>", svc + "\n    </application>", 1)
+
+          # Add 6 extra selectable launcher icon aliases (keep default MAIN/LAUNCHER active)
+          aliases = [
+              ("Obsidian", "ic_launcher_obsidian"),
+              ("Coral", "ic_launcher_coral"),
+              ("Emerald", "ic_launcher_emerald"),
+              ("Cyan", "ic_launcher_cyan"),
+              ("Violet", "ic_launcher_violet"),
+              ("Gold", "ic_launcher_gold"),
+          ]
+          alias_xml = ""
+          for suffix, icon_res in aliases:
+              alias_name = f".IconAlias{suffix}"
+              if alias_name not in txt:
+                  alias_xml += f'''
+        <activity-alias
+            android:name="{alias_name}"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/{icon_res}"
+            android:label="Matrix"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>'''
+          if alias_xml:
+              txt = txt.replace("</application>", alias_xml + "\n    </application>", 1)
+
+          txt = txt.replace('android:label="matrix_music"', 'android:label="Matrix"')
+          mf.write_text(txt, encoding="utf-8")
+          print("AndroidManifest.xml patched with ALL 10 permissions + 6 icon aliases OK!")
+          EOF
+
+      - name: Patch MainActivity.kt (AudioServiceActivity + Icon Switcher MethodChannel)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          for kt in Path("android/app/src/main/kotlin").rglob("MainActivity.kt"):
+              pkg_line = [l for l in kt.read_text(encoding="utf-8").splitlines() if l.startswith("package ")][0]
+              new_kt = f"""{pkg_line}
+
+          import android.content.ComponentName
+          import android.content.pm.PackageManager
+          import com.ryanheise.audioservice.AudioServiceActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : AudioServiceActivity() {{
+              private val channelName = "com.matrix.music/icon"
+              private val allAliases = listOf("Obsidian", "Coral", "Emerald", "Cyan", "Violet", "Gold")
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+                      .setMethodCallHandler {{ call, result ->
+                          if (call.method == "setIcon") {{
+                              val target = call.argument<String>("alias") ?: "Default"
+                              try {{
+                                  val pm = packageManager
+                                  val mainComp = ComponentName(packageName, "$packageName.MainActivity")
+                                  pm.setComponentEnabledSetting(
+                                      mainComp,
+                                      if (target == "Default") PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                      else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                      PackageManager.DONT_KILL_APP
+                                  )
+                                  for (suffix in allAliases) {{
+                                      val aliasComp = ComponentName(packageName, "$packageName.IconAlias$suffix")
+                                      pm.setComponentEnabledSetting(
+                                          aliasComp,
+                                          if (target == suffix) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                          else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                          PackageManager.DONT_KILL_APP
+                                      )
+                                  }}
+                                  result.success(true)
+                              }} catch (e: Exception) {{
+                                  result.success(false)
+                              }}
+                          }} else {{
+                              result.notImplemented()
+                          }}
+                      }}
+              }}
+          }}
+          """
+              # Remove the leading 10 spaces added by the triple-quoted string inside python
+              cleaned = "\n".join(line[10:] if line.startswith("          ") else line for line in new_kt.splitlines())
+              kt.write_text(cleaned + "\n", encoding="utf-8")
+              print("Patched MainActivity.kt OK:", kt)
+          EOF
+
+      - name: Force compileSdk 36 for Android plugins (safe afterEvaluate)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          kts = Path("android/build.gradle.kts")
+          if kts.exists():
+              txt = kts.read_text(encoding="utf-8")
+              if "setCompileSdkVersion" not in txt:
+                  patch = '''
+          subprojects {
+              val applySdk = {
+                  extensions.findByName("android")?.let { androidExt ->
+                      try {
+                          val m = androidExt.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType)
+                          m.invoke(androidExt, 36)
+                      } catch (_: Exception) {}
+                  }
+              }
+              if (state.executed) {
+                  applySdk()
+              } else {
+                  afterEvaluate { applySdk() }
+              }
+          }
+          '''
+                  kts.write_text(txt + "\n" + patch, encoding="utf-8")
+          groovy = Path("android/build.gradle")
+          if groovy.exists():
+              txt = groovy.read_text(encoding="utf-8")
+              if "compileSdkVersion 36" not in txt:
+                  patch = '''
+          subprojects {
+              def applySdk = {
+                  if (project.hasProperty("android")) {
+                      try {
+                          project.android.compileSdkVersion 36
+                      } catch (Exception ignored) {}
+                  }
+              }
+              if (project.state.executed) {
+                  applySdk()
+              } else {
+                  project.afterEvaluate { applySdk() }
+              }
+          }
+          '''
+                  groovy.write_text(txt + "\n" + patch, encoding="utf-8")
+          print("compileSdk 36 patch OK")
+          EOF
+
+      - name: Generate Matrix Default + 6 Preset App Icons
+        run: |
+          python3 -m pip install --quiet pillow || true
+          python3 - << 'EOF'
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          res_root = Path("android/app/src/main/res")
+
+          def make_tinted_icon(base_img, tint_rgb, bg_rgb):
+              bg = Image.new("RGBA", base_img.size, bg_rgb + (255,))
+              # Soft radial tint overlay blending with original logo
+              tinted = Image.blend(bg, base_img.convert("RGBA"), 0.58)
+              overlay = Image.new("RGBA", base_img.size, tint_rgb + (52,))
+              return Image.alpha_composite(tinted, overlay)
+
+          if Path("icon.png").exists():
+              src = Image.open("icon.png").convert("RGBA")
+          else:
+              src = Image.new("RGBA", (512, 512), (24, 20, 18, 255))
+              d = ImageDraw.Draw(src)
+              d.text((190, 150), "M", fill=(231, 185, 140, 255))
+
+          variants = {
+              "ic_launcher": src,
+              "ic_launcher_obsidian": make_tinted_icon(src, (40, 40, 48), (6, 6, 8)),
+              "ic_launcher_coral": make_tinted_icon(src, (224, 122, 95), (42, 18, 16)),
+              "ic_launcher_emerald": make_tinted_icon(src, (82, 209, 160), (12, 34, 28)),
+              "ic_launcher_cyan": make_tinted_icon(src, (99, 210, 255), (10, 28, 42)),
+              "ic_launcher_violet": make_tinted_icon(src, (179, 136, 255), (26, 16, 44)),
+              "ic_launcher_gold": make_tinted_icon(src, (255, 209, 102), (42, 32, 12)),
+          }
+
+          for folder, px in sizes.items():
+              out_dir = res_root / folder
+              out_dir.mkdir(parents=True, exist_ok=True)
+              for name, img in variants.items():
+                  resized = img.resize((px, px), Image.Resampling.LANCZOS)
+                  resized.save(out_dir / f"{name}.png")
+                  if name == "ic_launcher":
+                      resized.save(out_dir / "ic_launcher_round.png")
+          print("Generated Default + 6 preset Matrix launcher icons OK!")
+          EOF
+
+      - name: Get Flutter packages
+        run: flutter pub get
+
+      - name: Build Debug APK
+        run: flutter build apk --debug
+
+      - name: Upload Matrix v8.5.2 MAX APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-v8-flutter-apk
+          path: build/app/outputs/apk/debug/app-debug.apk
